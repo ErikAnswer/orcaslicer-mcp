@@ -3724,7 +3724,8 @@ async def apply_calibration(
     filament_flow_ratio to current x (100 + modifier) / 100, or current + modifier with
     linear=True (both read from the stored preset); temp_tower sets nozzle_temperature;
     max_volumetric_speed sets filament_max_volumetric_speed (pass it already reduced if you want
-    a margin); retraction sets the filament's filament_retraction_length override. vfa is
+    a margin); retraction sets the filament's filament_retraction_length override. A preset that
+    keeps a value per extruder variant gets the new value in every variant. vfa is
     refused: it has no preset key. circle_compensation takes measurements instead of value: it
     fits radial correction = coef_1 x speed + coef_2 x diameter + coef_3 by least squares, holes
     into hole_coef_1..3 and pegs into counter_coef_1..3 (coef_1 stays 0 without several speeds,
