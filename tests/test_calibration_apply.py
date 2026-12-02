@@ -120,6 +120,14 @@ def test_direct_values_are_written_once_per_extruder_variant(test, value, key, e
     assert calibration_changes(test, value, SIX_VARIANTS).changes == {key: ",".join([expected] * 6)}
 
 
+def test_temperature_warns_when_any_variant_range_excludes_it():
+    stored = SIX_VARIANTS | {"nozzle_temperature_range_high": "230,230,230,230,230,210"}
+    warnings = calibration_changes("temp_tower", 215, stored).warnings
+    assert [w for w in warnings if "outside" in w] == [
+        "215 °C is outside the filament's recommended range 190-210 °C"]
+    assert not [w for w in calibration_changes("temp_tower", 215, SIX_VARIANTS).warnings if "outside" in w]
+
+
 def test_a_key_missing_from_the_preset_is_written_once():
     assert calibration_changes("pa_pattern", 0.03, {}).changes == {
         "pressure_advance": "0.03", "enable_pressure_advance": "1"}

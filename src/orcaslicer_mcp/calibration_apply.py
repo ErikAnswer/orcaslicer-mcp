@@ -66,12 +66,10 @@ def _per_variant(stored: dict, changes: dict[str, str]) -> dict[str, str]:
 
 
 def _temperature_warnings(stored: dict, value: float) -> list[str]:
-    low = _floats(stored.get("nozzle_temperature_range_low"))
-    high = _floats(stored.get("nozzle_temperature_range_high"))
-    if low and high and not low[0] <= value <= high[0]:
-        return [f"{_fmt(value)} °C is outside the filament's recommended range "
-                f"{_fmt(low[0])}-{_fmt(high[0])} °C"]
-    return []
+    ranges = zip(_floats(stored.get("nozzle_temperature_range_low")),
+                 _floats(stored.get("nozzle_temperature_range_high")))
+    return [f"{_fmt(value)} °C is outside the filament's recommended range {_fmt(low)}-{_fmt(high)} °C"
+            for low, high in dict.fromkeys(ranges) if not low <= value <= high]
 
 
 def calibration_changes(test: str, value: float, stored: dict, linear: bool = False) -> CalibrationChanges:
