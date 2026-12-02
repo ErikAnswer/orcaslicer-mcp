@@ -3552,7 +3552,8 @@ async def load_parts(
         return {"error": "bad_parts",
                 "detail": f"paths takes 2 to {_MAX_PARTS} file paths or library URLs, or a single STEP file"}
     single_step = len(paths) == 1
-    if single_step and not _STEP_FILE.search(paths[0].split("#", 1)[0]):
+    single_name = paths[0].split("#", 1)[0] if re.match(r"https?://", paths[0], re.IGNORECASE) else paths[0]
+    if single_step and not _STEP_FILE.search(single_name):
         return {"error": "bad_parts", "part": paths[0],
                 "detail": "a single file must be a STEP file, loaded with a part per solid; load any other single "
                           "file with load_model"}

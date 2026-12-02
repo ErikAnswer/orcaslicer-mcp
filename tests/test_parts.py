@@ -55,7 +55,8 @@ async def test_load_parts_refuses_a_bad_list_before_anything_is_sent(paths):
     assert not route.called
 
 
-@pytest.mark.parametrize("step", ["C:/models/templo.STEP", "http://impresora3d.casa/api/download?root=out&path=t/templo.stp"])
+@pytest.mark.parametrize("step", ["C:/models/templo.STEP", "C:/models/templo#2.step",
+                                  "http://impresora3d.casa/api/download?root=out&path=t/templo.stp#top"])
 @respx.mock
 async def test_load_parts_sends_a_single_step_file_to_split_by_solid(step):
     _status(["model", "object_parts", "object_parts_step"])
