@@ -3179,6 +3179,8 @@ async def load_model(path: str) -> dict:
 
 _MAX_PARTS = 32
 _PARTS_BUILD = "fork erik-v2.5.1-mcp.23 or later"
+_PARTS_STEP_BUILD = "fork erik-v2.5.3-mcp.26 or later"
+_STEP_FILE = re.compile(r"\.(step|stp)(\?|&|$)", re.IGNORECASE)
 
 
 async def _plugin_refusal(c) -> dict | None:
@@ -3526,7 +3528,7 @@ async def add_modifier(
 async def load_parts(
     paths: Annotated[list[str], Field(description=(
         "2 to 32 files, each a path on the OrcaSlicer machine or a home model library URL; .stl, .obj, .step or "
-        ".stp, never .3mf."))],
+        ".stp, never .3mf. Or a single STEP file, loaded with a part per solid."))],
 ) -> dict:
     """Load several model files as one object with a part per file, each where its file puts it; load_model loads one file as its own object.
 
@@ -3536,20 +3538,36 @@ async def load_parts(
     "Load these files as a single object with multiple parts?". load_model would lay each file
     flat on the bed as a separate object.
 
+    A single STEP file whose solids are the colours (a compound, not an assembly) becomes one
+    object with a part per solid, as with "Split compound and compsolid" on; an assembly
+    already loads with a part per component through load_model.
+
     The reply gives the object and its `parts` (id, name, extruder, size and box on the bed);
     give each part its filament with set_part_config. URLs follow the rules of load_model.
-    Needs the OrcaSlicer MCP build erik-v2.5.1-mcp.23 or later.
+    Needs the OrcaSlicer MCP build erik-v2.5.1-mcp.23 or later, and erik-v2.5.3-mcp.26 for a
+    single STEP file.
     """
-    if not isinstance(paths, list) or not 2 <= len(paths) <= _MAX_PARTS or not all(
+    if not isinstance(paths, list) or not 1 <= len(paths) <= _MAX_PARTS or not all(
             isinstance(p, str) and p for p in paths):
-        return {"error": "bad_parts", "detail": f"paths takes 2 to {_MAX_PARTS} file paths or library URLs"}
+        return {"error": "bad_parts",
+                "detail": f"paths takes 2 to {_MAX_PARTS} file paths or library URLs, or a single STEP file"}
+    single_step = len(paths) == 1
+    single_name = paths[0].split("#", 1)[0] if re.match(r"https?://", paths[0], re.IGNORECASE) else paths[0]
+    if single_step and not _STEP_FILE.search(single_name):
+        return {"error": "bad_parts", "part": paths[0],
+                "detail": "a single file must be a STEP file, loaded with a part per solid; load any other single "
+                          "file with load_model"}
     try:
         async with _client() as c:
             status = await c.get_status()
             if status.get("backend") == "plugin":
                 return _plugin_text(_CURRENT_TOOL.get())
-            if "object_parts" not in (status.get("capabilities") or []):
+            capabilities = status.get("capabilities") or []
+            if "object_parts" not in capabilities:
                 return {"error": f"not available on this OrcaSlicer build (needs {_PARTS_BUILD})"}
+            if single_step and "object_parts_step" not in capabilities:
+                return {"error": f"a single STEP file is not available on this OrcaSlicer build "
+                                 f"(needs {_PARTS_STEP_BUILD}); load_model loads it as one part"}
             return await c.load_parts(paths)
     except ApiError as e:
         out = _m4_err(e, _PARTS_BUILD)

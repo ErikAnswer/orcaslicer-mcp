@@ -55,6 +55,37 @@ async def test_load_parts_refuses_a_bad_list_before_anything_is_sent(paths):
     assert not route.called
 
 
+@pytest.mark.parametrize("step", ["C:/models/templo.STEP", "C:/models/templo#2.step",
+                                  "http://impresora3d.casa/api/download?root=out&path=t/templo.stp#top"])
+@respx.mock
+async def test_load_parts_sends_a_single_step_file_to_split_by_solid(step):
+    _status(["model", "object_parts", "object_parts_step"])
+    route = respx.post(MODEL).mock(return_value=httpx.Response(200, json=LOADED))
+    out = await srv.load_parts([step])
+    assert out["single_object"] is True
+    assert json.loads(route.calls.last.request.read()) == {"parts": [step]}
+
+
+@respx.mock
+async def test_load_parts_with_a_single_step_file_on_an_older_build_loads_nothing():
+    _status(["model", "object_parts"])
+    route = respx.post(MODEL).mock(return_value=httpx.Response(400, json={"error": "bad_parts"}))
+    out = await srv.load_parts(["C:/models/templo.step"])
+    assert "erik-v2.5.3-mcp.26" in out["error"]
+    assert not route.called
+
+
+@pytest.mark.parametrize("single", ["C:/models/body.stl", "C:/models/templo.step.stl",
+                                    "http://impresora3d.casa/api/download?root=out&path=t/body.obj"])
+@respx.mock
+async def test_load_parts_refuses_a_single_file_that_is_not_step(single):
+    route = respx.post(MODEL).mock(return_value=httpx.Response(200, json=LOADED))
+    out = await srv.load_parts([single])
+    assert out["error"] == "bad_parts"
+    assert out["part"] == single
+    assert not route.called
+
+
 @respx.mock
 async def test_load_parts_relays_the_file_that_failed():
     _status(["model", "object_parts"])
