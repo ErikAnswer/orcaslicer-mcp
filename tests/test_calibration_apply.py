@@ -97,6 +97,42 @@ def test_linear_is_ignored_with_a_warning_outside_flow():
     assert any("linear" in w for w in plan.warnings)
 
 
+SIX_VARIANTS = {
+    "pressure_advance": "0.02,0.02,0.02,0.02,0.02,0.02", "enable_pressure_advance": "0,0,0,0,0,0",
+    "nozzle_temperature": "220,220,220,220,220,220", "nozzle_temperature_range_low": "190,190,190,190,190,190",
+    "nozzle_temperature_range_high": "230,230,230,230,230,230",
+    "filament_max_volumetric_speed": "21,21,21,21,21,21", "filament_retraction_length": "nil,nil,nil,nil,nil,nil",
+}
+
+
+@pytest.mark.parametrize("test", ["pa_line", "pa_pattern", "pa_tower"])
+def test_pa_is_written_once_per_extruder_variant(test):
+    plan = calibration_changes(test, 0.028, SIX_VARIANTS)
+    assert plan.changes == {"pressure_advance": ",".join(["0.028"] * 6), "enable_pressure_advance": "1,1,1,1,1,1"}
+    assert plan.previous["pressure_advance"] == SIX_VARIANTS["pressure_advance"]
+
+
+@pytest.mark.parametrize("test,value,key,expected", [
+    ("temp_tower", 215, "nozzle_temperature", "215"),
+    ("max_volumetric_speed", 18.5, "filament_max_volumetric_speed", "18.5"),
+    ("retraction", 0.8, "filament_retraction_length", "0.8")])
+def test_direct_values_are_written_once_per_extruder_variant(test, value, key, expected):
+    assert calibration_changes(test, value, SIX_VARIANTS).changes == {key: ",".join([expected] * 6)}
+
+
+def test_temperature_warns_when_any_variant_range_excludes_it():
+    stored = SIX_VARIANTS | {"nozzle_temperature_range_high": "230,230,230,230,230,210"}
+    warnings = calibration_changes("temp_tower", 215, stored).warnings
+    assert [w for w in warnings if "outside" in w] == [
+        "215 °C is outside the filament's recommended range 190-210 °C"]
+    assert not [w for w in calibration_changes("temp_tower", 215, SIX_VARIANTS).warnings if "outside" in w]
+
+
+def test_a_key_missing_from_the_preset_is_written_once():
+    assert calibration_changes("pa_pattern", 0.03, {}).changes == {
+        "pressure_advance": "0.03", "enable_pressure_advance": "1"}
+
+
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setattr(srv, "_client", lambda: OrcaClient(Config(base_url="http://x:13130", token="t", timeout=5)))
@@ -167,3 +203,18 @@ async def test_temperature_pairs_answer_reaches_the_save(client):
     assert "allow_temperature_pairs" not in json.loads(save.calls.last.request.read())
     await srv.apply_calibration("PLA", "temp_tower", 215, allow_temperature_pairs=True)
     assert json.loads(save.calls.last.request.read())["allow_temperature_pairs"] is True
+
+
+@respx.mock
+async def test_pa_reaches_a_six_variant_preset_with_six_values(client):
+    respx.get(f"{BASE}/status").mock(return_value=httpx.Response(200, json={}))
+    respx.post(f"{BASE}/preset/config").mock(return_value=httpx.Response(200, json={"config": SIX_VARIANTS}))
+    respx.put(f"{BASE}/preset").mock(return_value=httpx.Response(200, json={"selected": "PLA"}))
+    respx.get(f"{BASE}/config").mock(return_value=httpx.Response(200, json={"config": SIX_VARIANTS}))
+    put_cfg = respx.put(f"{BASE}/config").mock(return_value=httpx.Response(
+        200, json={"applied": ["pressure_advance", "enable_pressure_advance"]}))
+    respx.post(f"{BASE}/preset/save").mock(return_value=httpx.Response(200, json={"saved": True}))
+    out = await srv.apply_calibration("PLA", "pa_pattern", 0.028)
+    assert json.loads(put_cfg.calls.last.request.read()) == {
+        "pressure_advance": ",".join(["0.028"] * 6), "enable_pressure_advance": "1,1,1,1,1,1"}
+    assert "error" not in out

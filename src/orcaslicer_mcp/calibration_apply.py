@@ -57,13 +57,19 @@ def _flow_ratio(stored: dict, value: float, linear: bool) -> str:
     return ",".join(_fmt(s) for s in scaled)
 
 
+def _variant_count(raw: str | None) -> int:
+    return len(str(raw).split(",")) if raw is not None and str(raw).strip() else 1
+
+
+def _per_variant(stored: dict, changes: dict[str, str]) -> dict[str, str]:
+    return {key: ",".join([value] * _variant_count(stored.get(key))) for key, value in changes.items()}
+
+
 def _temperature_warnings(stored: dict, value: float) -> list[str]:
-    low = _floats(stored.get("nozzle_temperature_range_low"))
-    high = _floats(stored.get("nozzle_temperature_range_high"))
-    if low and high and not low[0] <= value <= high[0]:
-        return [f"{_fmt(value)} °C is outside the filament's recommended range "
-                f"{_fmt(low[0])}-{_fmt(high[0])} °C"]
-    return []
+    ranges = zip(_floats(stored.get("nozzle_temperature_range_low")),
+                 _floats(stored.get("nozzle_temperature_range_high")))
+    return [f"{_fmt(value)} °C is outside the filament's recommended range {_fmt(low)}-{_fmt(high)} °C"
+            for low, high in dict.fromkeys(ranges) if not low <= value <= high]
 
 
 def calibration_changes(test: str, value: float, stored: dict, linear: bool = False) -> CalibrationChanges:
@@ -80,14 +86,14 @@ def calibration_changes(test: str, value: float, stored: dict, linear: bool = Fa
 
     warnings: list[str] = []
     if test in PA_TESTS:
-        changes = {"pressure_advance": _fmt(value), "enable_pressure_advance": "1"}
+        changes = _per_variant(stored, {"pressure_advance": _fmt(value), "enable_pressure_advance": "1"})
     elif test == "flow_rate":
         changes = {"filament_flow_ratio": _flow_ratio(stored, value, linear)}
     else:
         key = DIRECT_KEYS[test]
         if test != "retraction" and value <= 0:
             raise CalibrationValueError(f"{test} value must be positive")
-        changes = {key: _fmt(value)}
+        changes = _per_variant(stored, {key: _fmt(value)})
         if test == "temp_tower":
             warnings = _temperature_warnings(stored, value)
             warnings.append("nozzle_temperature_initial_layer is left as it is")
