@@ -158,3 +158,13 @@ async def test_load_parts_reports_an_unreachable_orcaslicer_as_such():
     respx.get(STATUS).mock(side_effect=httpx.ConnectError("refused"))
     out = await srv.load_parts(FILES)
     assert "erik-v2.5.1-mcp.23" not in out["error"]
+
+
+@respx.mock
+async def test_load_parts_relays_the_objects_with_zero_volume_it_dropped():
+    _status(["model", "object_parts"])
+    warning = "C:/models/gold.stl: 1 object(s) with zero volume removed"
+    respx.post(MODEL).mock(return_value=httpx.Response(200, json=LOADED | {"warnings": [warning]}))
+    out = await srv.load_parts(FILES)
+    assert out["warnings"] == [warning]
+    assert out["objects"][0]["id"] == 7

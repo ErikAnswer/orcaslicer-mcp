@@ -3159,6 +3159,9 @@ async def load_model(path: str) -> dict:
     192.168.1.17): the slicer downloads it itself, e.g.
     http://impresora3d.casa/api/download?root=out&path=<object>/<piece>.stl. URL loads accept
     .stl/.obj/.step/.stp only, never .3mf.
+
+    When OrcaSlicer drops part of the file while loading it (objects with zero volume), the
+    reply carries `warnings`, one message per file naming it; tell the user what was left out.
     """
     try:
         async with _client() as c:
@@ -3544,6 +3547,7 @@ async def load_parts(
 
     The reply gives the object and its `parts` (id, name, extruder, size and box on the bed);
     give each part its filament with set_part_config. URLs follow the rules of load_model.
+    `warnings` names each file OrcaSlicer dropped objects with zero volume from, as in load_model.
     Needs the OrcaSlicer MCP build erik-v2.5.1-mcp.23 or later, and erik-v2.5.3-mcp.26 for a
     single STEP file.
     """

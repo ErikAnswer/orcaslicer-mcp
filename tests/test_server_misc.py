@@ -54,3 +54,13 @@ async def test_load_model_missing_file_new_fork(monkeypatch):
     out = await srv.load_model("/tmp/gone.stl")
     assert out["error"] == "file_not_found"
     assert not status.called
+
+@respx.mock
+async def test_load_model_relays_the_objects_with_zero_volume_it_dropped(monkeypatch):
+    _env(monkeypatch)
+    warning = "C:/models/bracket.stl: 2 object(s) with zero volume removed"
+    respx.post("http://x:13130/api/v1/model").mock(return_value=httpx.Response(200, json={
+        "loaded": True, "objects": [{"index": 0, "name": "bracket.stl"}], "warnings": [warning]}))
+    out = await srv.load_model("C:/models/bracket.stl")
+    assert out["warnings"] == [warning]
+    assert out["objects"][0]["name"] == "bracket.stl"

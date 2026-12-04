@@ -7,6 +7,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+- `load_model` and `load_parts` say what OrcaSlicer left out of a load that worked: when a file had objects with zero volume, OrcaSlicer drops them and the reply comes with `warnings`, one message per file naming it, instead of the dialog it used to open on the PC. Needs the OrcaSlicer MCP build erik-v2.5.3-mcp.27; older builds load the same without saying it.
+
 ### Changed
 - Merged orcaslicer-mcp 0.1.28 and 0.1.29 (text in a number list is refused before it reaches OrcaSlicer, refusals keep their reason and the settings already applied, plugin fixes). Built for OrcaSlicer 2.5.3.
 - Merged orcaslicer-mcp 0.1.26 and 0.1.27 (Bambu Lab printer status through OrcaSlicer, `list_printers`, `select_printer`, plugin on port 13131). The project tools keep our contract by name, and publishing to PyPI, the MCP registry and OrcaCloud stays out.
