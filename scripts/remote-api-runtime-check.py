@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Runtime checks for the three Remote API fixes (orcaslicer-mcp #9, #10, #11).
+"""Runtime checks for Remote API fixes (orcaslicer-mcp #9, #10, #11; Nido #2669).
 
-Usage: ORCA_BASE=http://127.0.0.1:13131 ORCA_TOKEN=... python3 orca-runtime-test.py
+Usage: ORCA_BASE=http://127.0.0.1:13131 ORCA_TOKEN=... python3 remote-api-runtime-check.py
 Read-mostly: every write is restored, and each check asserts the BEFORE state too,
 so a check cannot pass by accident on an already-broken value.
+
+The parts checks load the files of remote-api-fixtures/ from the OrcaSlicer machine.
+Run on that machine, they are found next to this script; from elsewhere, copy the
+folder there and set ORCA_FIXTURES_DIR to its path as OrcaSlicer sees it
+(e.g. ORCA_FIXTURES_DIR="C:\\Users\\me\\remote-api-fixtures").
 """
 import json, os, sys, urllib.request, urllib.error
 
@@ -94,6 +99,38 @@ now_wl = get_key(PK)
 if now_wl != orig_wl:
     call("PUT", "/api/v1/config", {PK: orig_wl})
 check("wall_loops restored", get_key(PK) == orig_wl, "orig=%r now=%r" % (orig_wl, get_key(PK)))
+
+# ---------------------------------------------------------------- #2669
+print("\n=== #2669 parts refuses a file whose only object has zero volume ===")
+FIXTURES = os.environ.get("ORCA_FIXTURES_DIR",
+                          os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote-api-fixtures"))
+SEPARATOR = "\\" if "\\" in FIXTURES else "/"
+
+def fixture(name):
+    return FIXTURES.rstrip("\\/") + SEPARATOR + name
+
+def plate_objects():
+    s, j = call("GET", "/api/v1/objects")
+    return s, sorted((o.get("id"), o.get("name")) for o in j.get("objects", []))
+
+def check_refused_parts_load(case, parts, flat):
+    s, before = plate_objects()
+    check(case + ": plate readable BEFORE", s == 200, "status=%d objects=%d" % (s, len(before)))
+    s, j = call("POST", "/api/v1/model", {"parts": parts})
+    check(case + ": refused with 422", s == 422, "status=%d %s" % (s, json.dumps(j)[:200]))
+    check(case + ": error is load_failed", j.get("error") == "load_failed", repr(j.get("error")))
+    check(case + ": files_without_parts names only the flat STL",
+          j.get("files_without_parts") == [flat], repr(j.get("files_without_parts")))
+    errors = " ".join(j.get("errors", []))
+    check(case + ": errors say the flat STL had zero volume",
+          "zero volume" in errors and "flat.stl" in errors, errors[:200])
+    s, after = plate_objects()
+    check(case + ": plate holds the same objects as BEFORE", s == 200 and after == before,
+          "before=%r after=%r" % (before, after))
+
+STEP, CUBE, FLAT = fixture("two_solids.step"), fixture("cube.stl"), fixture("flat.stl")
+check_refused_parts_load("STEP of two solids + cube + flat STL", [STEP, CUBE, FLAT], FLAT)
+check_refused_parts_load("cube + flat STL (lone surviving object)", [CUBE, FLAT], FLAT)
 
 # ---------------------------------------------------------------- summary
 print("\n=== summary ===")
