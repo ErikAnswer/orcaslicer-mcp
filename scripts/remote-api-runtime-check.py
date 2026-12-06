@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
-"""Runtime checks for the three Remote API fixes (orcaslicer-mcp #9, #10, #11).
+"""Runtime checks for Remote API fixes (orcaslicer-mcp #9, #10, #11; Nido #2669).
 
-Usage: ORCA_BASE=http://127.0.0.1:13131 ORCA_TOKEN=... python3 orca-runtime-test.py
+Usage: ORCA_BASE=http://127.0.0.1:13131 ORCA_TOKEN=... python3 remote-api-runtime-check.py
 Read-mostly: every write is restored, and each check asserts the BEFORE state too,
 so a check cannot pass by accident on an already-broken value.
+
+The parts checks load the files of remote-api-fixtures/ from the OrcaSlicer machine.
+Run on that machine, they are found next to this script; from elsewhere, copy the
+folder there and set ORCA_FIXTURES_DIR to its path as OrcaSlicer sees it
+(e.g. ORCA_FIXTURES_DIR="C:\\Users\\me\\remote-api-fixtures"), or upload them to
+the home model library and set ORCA_FIXTURES_URL to the download URL that each
+file name completes (e.g. ORCA_FIXTURES_URL=
+"http://192.168.1.17/api/download?root=scratch&path=check-"): OrcaSlicer then
+downloads them to its own disk and files_without_parts names the URL.
 """
 import json, os, sys, urllib.request, urllib.error
 
@@ -94,6 +103,60 @@ now_wl = get_key(PK)
 if now_wl != orig_wl:
     call("PUT", "/api/v1/config", {PK: orig_wl})
 check("wall_loops restored", get_key(PK) == orig_wl, "orig=%r now=%r" % (orig_wl, get_key(PK)))
+
+# ---------------------------------------------------------------- #2669
+print("\n=== #2669 parts refuses a file whose only object has zero volume ===")
+FIXTURES = os.environ.get("ORCA_FIXTURES_DIR",
+                          os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote-api-fixtures"))
+FIXTURES_URL = os.environ.get("ORCA_FIXTURES_URL")
+SEPARATOR = "\\" if "\\" in FIXTURES else "/"
+
+def fixture(name):
+    if FIXTURES_URL:
+        return FIXTURES_URL + name
+    return FIXTURES.rstrip("\\/") + SEPARATOR + name
+
+def as_dict(j):
+    return j if isinstance(j, dict) else {}
+
+def plate_objects():
+    s, j = call("GET", "/api/v1/objects")
+    return s, sorted((o.get("id"), o.get("name")) for o in as_dict(j).get("objects", []))
+
+def remove_objects_not_in(kept):
+    _, now = plate_objects()
+    for object_id, _ in sorted(set(now) - set(kept)):
+        call("DELETE", "/api/v1/objects/%d" % object_id)
+
+def check_refused_parts_load(case, parts, flat):
+    s, before = plate_objects()
+    check(case + ": plate readable BEFORE", s == 200, "status=%d objects=%d" % (s, len(before)))
+    s, j = call("POST", "/api/v1/model", {"parts": parts})
+    j = as_dict(j)
+    check(case + ": refused with 422", s == 422, "status=%d %s" % (s, json.dumps(j)[:200]))
+    check(case + ": error is load_failed", j.get("error") == "load_failed", repr(j.get("error")))
+    check(case + ": files_without_parts names only the flat STL",
+          j.get("files_without_parts") == [flat], repr(j.get("files_without_parts")))
+    errors = " ".join(j.get("errors", []))
+    check(case + ": errors say the flat STL had zero volume",
+          "zero volume" in errors and "flat.stl" in errors, errors[:200])
+    s, after = plate_objects()
+    check(case + ": plate holds the same objects as BEFORE", s == 200 and after == before,
+          "before=%r after=%r" % (before, after))
+    remove_objects_not_in(before)
+
+STEP, CUBE, FLAT = fixture("two_solids.step"), fixture("cube.stl"), fixture("flat.stl")
+_, plate_at_start = plate_objects()
+s, _ = call("POST", "/api/v1/model", {"url": CUBE} if FIXTURES_URL else {"path": CUBE})
+_, plate_with_cube = plate_objects()
+check("a cube is loaded first so the plate is not empty", s == 200 and len(plate_with_cube) == len(plate_at_start) + 1,
+      "status=%d objects=%d" % (s, len(plate_with_cube)))
+check_refused_parts_load("STEP of two solids + cube + flat STL", [STEP, CUBE, FLAT], FLAT)
+check_refused_parts_load("cube + flat STL (lone surviving object)", [CUBE, FLAT], FLAT)
+remove_objects_not_in(plate_at_start)
+_, plate_at_end = plate_objects()
+check("plate back as it was at the start", plate_at_end == plate_at_start,
+      "start=%r end=%r" % (plate_at_start, plate_at_end))
 
 # ---------------------------------------------------------------- summary
 print("\n=== summary ===")
