@@ -116,14 +116,23 @@ def fixture(name):
         return FIXTURES_URL + name
     return FIXTURES.rstrip("\\/") + SEPARATOR + name
 
+def as_dict(j):
+    return j if isinstance(j, dict) else {}
+
 def plate_objects():
     s, j = call("GET", "/api/v1/objects")
-    return s, sorted((o.get("id"), o.get("name")) for o in j.get("objects", []))
+    return s, sorted((o.get("id"), o.get("name")) for o in as_dict(j).get("objects", []))
+
+def remove_objects_not_in(kept):
+    _, now = plate_objects()
+    for object_id, _ in sorted(set(now) - set(kept)):
+        call("DELETE", "/api/v1/objects/%d" % object_id)
 
 def check_refused_parts_load(case, parts, flat):
     s, before = plate_objects()
     check(case + ": plate readable BEFORE", s == 200, "status=%d objects=%d" % (s, len(before)))
     s, j = call("POST", "/api/v1/model", {"parts": parts})
+    j = as_dict(j)
     check(case + ": refused with 422", s == 422, "status=%d %s" % (s, json.dumps(j)[:200]))
     check(case + ": error is load_failed", j.get("error") == "load_failed", repr(j.get("error")))
     check(case + ": files_without_parts names only the flat STL",
@@ -134,10 +143,20 @@ def check_refused_parts_load(case, parts, flat):
     s, after = plate_objects()
     check(case + ": plate holds the same objects as BEFORE", s == 200 and after == before,
           "before=%r after=%r" % (before, after))
+    remove_objects_not_in(before)
 
 STEP, CUBE, FLAT = fixture("two_solids.step"), fixture("cube.stl"), fixture("flat.stl")
+_, plate_at_start = plate_objects()
+s, _ = call("POST", "/api/v1/model", {"url": CUBE} if FIXTURES_URL else {"path": CUBE})
+_, plate_with_cube = plate_objects()
+check("a cube is loaded first so the plate is not empty", s == 200 and len(plate_with_cube) == len(plate_at_start) + 1,
+      "status=%d objects=%d" % (s, len(plate_with_cube)))
 check_refused_parts_load("STEP of two solids + cube + flat STL", [STEP, CUBE, FLAT], FLAT)
 check_refused_parts_load("cube + flat STL (lone surviving object)", [CUBE, FLAT], FLAT)
+remove_objects_not_in(plate_at_start)
+_, plate_at_end = plate_objects()
+check("plate back as it was at the start", plate_at_end == plate_at_start,
+      "start=%r end=%r" % (plate_at_start, plate_at_end))
 
 # ---------------------------------------------------------------- summary
 print("\n=== summary ===")
