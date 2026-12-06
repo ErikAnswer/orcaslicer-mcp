@@ -8,7 +8,11 @@ so a check cannot pass by accident on an already-broken value.
 The parts checks load the files of remote-api-fixtures/ from the OrcaSlicer machine.
 Run on that machine, they are found next to this script; from elsewhere, copy the
 folder there and set ORCA_FIXTURES_DIR to its path as OrcaSlicer sees it
-(e.g. ORCA_FIXTURES_DIR="C:\\Users\\me\\remote-api-fixtures").
+(e.g. ORCA_FIXTURES_DIR="C:\\Users\\me\\remote-api-fixtures"), or upload them to
+the home model library and set ORCA_FIXTURES_URL to the download URL that each
+file name completes (e.g. ORCA_FIXTURES_URL=
+"http://192.168.1.17/api/download?root=scratch&path=check-"): OrcaSlicer then
+downloads them to its own disk and files_without_parts names the URL.
 """
 import json, os, sys, urllib.request, urllib.error
 
@@ -104,9 +108,12 @@ check("wall_loops restored", get_key(PK) == orig_wl, "orig=%r now=%r" % (orig_wl
 print("\n=== #2669 parts refuses a file whose only object has zero volume ===")
 FIXTURES = os.environ.get("ORCA_FIXTURES_DIR",
                           os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote-api-fixtures"))
+FIXTURES_URL = os.environ.get("ORCA_FIXTURES_URL")
 SEPARATOR = "\\" if "\\" in FIXTURES else "/"
 
 def fixture(name):
+    if FIXTURES_URL:
+        return FIXTURES_URL + name
     return FIXTURES.rstrip("\\/") + SEPARATOR + name
 
 def plate_objects():
