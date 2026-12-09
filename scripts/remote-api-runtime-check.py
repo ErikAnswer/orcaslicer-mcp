@@ -145,18 +145,33 @@ def check_refused_parts_load(case, parts, flat):
           "before=%r after=%r" % (before, after))
     remove_objects_not_in(before)
 
+def run_refused_parts_cases():
+    s, _ = call("POST", "/api/v1/model", {"url": CUBE} if FIXTURES_URL else {"path": CUBE})
+    _, plate_with_cube = plate_objects()
+    cube_loaded = s == 200 and len(plate_with_cube) == len(plate_at_start) + 1
+    check("a cube is loaded first so the plate is not empty", cube_loaded,
+          "status=%d objects=%d" % (s, len(plate_with_cube)))
+    if not cube_loaded:
+        check("parts cases skipped: they need the cube on the plate", False, "")
+        return
+    check_refused_parts_load("STEP of two solids + cube + flat STL", [STEP, CUBE, FLAT], FLAT)
+    check_refused_parts_load("cube + flat STL (lone surviving object)", [CUBE, FLAT], FLAT)
+
 STEP, CUBE, FLAT = fixture("two_solids.step"), fixture("cube.stl"), fixture("flat.stl")
-_, plate_at_start = plate_objects()
-s, _ = call("POST", "/api/v1/model", {"url": CUBE} if FIXTURES_URL else {"path": CUBE})
-_, plate_with_cube = plate_objects()
-check("a cube is loaded first so the plate is not empty", s == 200 and len(plate_with_cube) == len(plate_at_start) + 1,
-      "status=%d objects=%d" % (s, len(plate_with_cube)))
-check_refused_parts_load("STEP of two solids + cube + flat STL", [STEP, CUBE, FLAT], FLAT)
-check_refused_parts_load("cube + flat STL (lone surviving object)", [CUBE, FLAT], FLAT)
-remove_objects_not_in(plate_at_start)
-_, plate_at_end = plate_objects()
-check("plate back as it was at the start", plate_at_end == plate_at_start,
-      "start=%r end=%r" % (plate_at_start, plate_at_end))
+s, plate_at_start = plate_objects()
+check("plate readable at the start", s == 200, "status=%d" % s)
+if s == 200:
+    try:
+        run_refused_parts_cases()
+    except Exception as e:
+        check("parts cases ran to the end", False, "%s: %s" % (type(e).__name__, e))
+    finally:
+        remove_objects_not_in(plate_at_start)
+        _, plate_at_end = plate_objects()
+        check("plate back as it was at the start", plate_at_end == plate_at_start,
+              "start=%r end=%r" % (plate_at_start, plate_at_end))
+else:
+    check("parts cases skipped: the plate cannot be put back without its starting state", False, "")
 
 # ---------------------------------------------------------------- summary
 print("\n=== summary ===")
