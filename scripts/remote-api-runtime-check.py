@@ -147,10 +147,10 @@ def check_refused_parts_load(case, parts, flat):
 
 def run_refused_parts_cases():
     s, _ = call("POST", "/api/v1/model", {"url": CUBE} if FIXTURES_URL else {"path": CUBE})
-    _, plate_with_cube = plate_objects()
-    cube_loaded = s == 200 and len(plate_with_cube) == len(plate_at_start) + 1
+    read_status, plate_with_cube = plate_objects()
+    cube_loaded = s == 200 and read_status == 200 and len(plate_with_cube) == len(plate_at_start) + 1
     check("a cube is loaded first so the plate is not empty", cube_loaded,
-          "status=%d objects=%d" % (s, len(plate_with_cube)))
+          "status=%d plate read status=%d objects=%d" % (s, read_status, len(plate_with_cube)))
     if not cube_loaded:
         check("parts cases skipped: they need the cube on the plate", False, "")
         return
@@ -166,10 +166,14 @@ if s == 200:
     except Exception as e:
         check("parts cases ran to the end", False, "%s: %s" % (type(e).__name__, e))
     finally:
-        remove_objects_not_in(plate_at_start)
-        _, plate_at_end = plate_objects()
-        check("plate back as it was at the start", plate_at_end == plate_at_start,
-              "start=%r end=%r" % (plate_at_start, plate_at_end))
+        try:
+            remove_objects_not_in(plate_at_start)
+            _, plate_at_end = plate_objects()
+            check("plate back as it was at the start", plate_at_end == plate_at_start,
+                  "start=%r end=%r" % (plate_at_start, plate_at_end))
+        except Exception as e:
+            check("plate back as it was at the start", False,
+                  "could not restore it, remove what was added by hand: %s: %s" % (type(e).__name__, e))
 else:
     check("parts cases skipped: the plate cannot be put back without its starting state", False, "")
 
