@@ -168,9 +168,9 @@ if s == 200:
     finally:
         try:
             remove_objects_not_in(plate_at_start)
-            _, plate_at_end = plate_objects()
-            check("plate back as it was at the start", plate_at_end == plate_at_start,
-                  "start=%r end=%r" % (plate_at_start, plate_at_end))
+            end_status, plate_at_end = plate_objects()
+            check("plate back as it was at the start", end_status == 200 and plate_at_end == plate_at_start,
+                  "plate read status=%d start=%r end=%r" % (end_status, plate_at_start, plate_at_end))
         except Exception as e:
             check("plate back as it was at the start", False,
                   "could not restore it, remove what was added by hand: %s: %s" % (type(e).__name__, e))
