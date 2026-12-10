@@ -17,7 +17,7 @@ downloads them to its own disk and files_without_parts names the URL.
 import json, os, sys, urllib.request, urllib.error
 
 BASE  = os.environ.get("ORCA_BASE", "http://127.0.0.1:13131")
-TOKEN = os.environ["ORCA_TOKEN"]
+TOKEN = os.environ.get("ORCA_TOKEN", "")
 results = []
 
 def call(method, path, body=None):
@@ -42,70 +42,72 @@ def get_key(k):
     s, j = call("GET", "/api/v1/config?keys=" + k)
     return j.get("config", {}).get(k)
 
-print("=== connectivity ===")
-s, st = call("GET", "/api/v1/status")
-check("GET /status reachable", s == 200, "status=%d" % s)
-if s != 200:
-    sys.exit("cannot reach OrcaSlicer Remote API at " + BASE)
-print(json.dumps({k: st.get(k) for k in ("presets", "modified") if k in st}, indent=2)[:800])
+def check_connectivity():
+    print("=== connectivity ===")
+    s, st = call("GET", "/api/v1/status")
+    check("GET /status reachable", s == 200, "status=%d" % s)
+    if s != 200:
+        sys.exit("cannot reach OrcaSlicer Remote API at " + BASE)
+    print(json.dumps({k: st.get(k) for k in ("presets", "modified") if k in st}, indent=2)[:800])
 
 # ---------------------------------------------------------------- #9
-print("\n=== #9 per-filament length guard ===")
-KEY = "hot_plate_temp"
-before = get_key(KEY)
-check("baseline readable", before is not None, "%s=%r" % (KEY, before))
-n = len(before.split(",")) if before else 0
+def check_per_filament_length_guard():
+    print("\n=== #9 per-filament length guard ===")
+    KEY = "hot_plate_temp"
+    before = get_key(KEY)
+    check("baseline readable", before is not None, "%s=%r" % (KEY, before))
+    n = len(before.split(",")) if before else 0
 
-# a write with one MORE entry than the preset holds must be refused
-bad = ",".join((before.split(",") + ["70"])) if before else "70,70"
-s, j = call("PUT", "/api/v1/config", {KEY: bad})
-errs = j.get("errors", {})
-check("over-long write rejected with 422", s == 422, "status=%d" % s)
-check("error names per_filament_length_mismatch",
-      "per_filament_length_mismatch" in str(errs.get(KEY, "")), str(errs.get(KEY, ""))[:160])
-check("nothing applied", j.get("applied") == [], repr(j.get("applied")))
-after = get_key(KEY)
-check("value UNCHANGED after rejected write", after == before, "before=%r after=%r" % (before, after))
+    # a write with one MORE entry than the preset holds must be refused
+    bad = ",".join((before.split(",") + ["70"])) if before else "70,70"
+    s, j = call("PUT", "/api/v1/config", {KEY: bad})
+    errs = j.get("errors", {})
+    check("over-long write rejected with 422", s == 422, "status=%d" % s)
+    check("error names per_filament_length_mismatch",
+          "per_filament_length_mismatch" in str(errs.get(KEY, "")), str(errs.get(KEY, ""))[:160])
+    check("nothing applied", j.get("applied") == [], repr(j.get("applied")))
+    after = get_key(KEY)
+    check("value UNCHANGED after rejected write", after == before, "before=%r after=%r" % (before, after))
 
-# a single-value write to the edited preset must still work (N==1 case)
-if n == 1:
-    s, j = call("PUT", "/api/v1/config", {KEY: before})
-    check("write-back of unchanged single value still accepted", s == 200, "status=%d" % s)
-    check("value still unchanged", get_key(KEY) == before, "")
-else:
-    s, j = call("PUT", "/api/v1/config", {KEY: before})
-    check("merged %d-entry write-back rejected (the #9 bug)" % n, s == 422,
-          "status=%d err=%s" % (s, str(j.get("errors", {}).get(KEY, ""))[:120]))
-    check("value UNCHANGED after merged write-back", get_key(KEY) == before, "")
+    # a single-value write to the edited preset must still work (N==1 case)
+    if n == 1:
+        s, j = call("PUT", "/api/v1/config", {KEY: before})
+        check("write-back of unchanged single value still accepted", s == 200, "status=%d" % s)
+        check("value still unchanged", get_key(KEY) == before, "")
+    else:
+        s, j = call("PUT", "/api/v1/config", {KEY: before})
+        check("merged %d-entry write-back rejected (the #9 bug)" % n, s == 422,
+              "status=%d err=%s" % (s, str(j.get("errors", {}).get(KEY, ""))[:120]))
+        check("value UNCHANGED after merged write-back", get_key(KEY) == before, "")
 
 # ---------------------------------------------------------------- #10
-print("\n=== #10 select_preset reports discarded groups ===")
-PK = "wall_loops"
-orig_wl = get_key(PK)
-s, j = call("PUT", "/api/v1/config", {PK: str(int(orig_wl) + 1)})
-check("print-group override applied", s == 200, "status=%d %s" % (s, j.get("applied")))
-s, st2 = call("GET", "/api/v1/status")
-mod_print = (st2.get("modified") or {}).get("print", [])
-check("status shows print dirty BEFORE select", PK in mod_print, repr(mod_print)[:160])
+def check_select_preset_discards_changes():
+    print("\n=== #10 select_preset reports discarded groups ===")
+    PK = "wall_loops"
+    orig_wl = get_key(PK)
+    s, j = call("PUT", "/api/v1/config", {PK: str(int(orig_wl) + 1)})
+    check("print-group override applied", s == 200, "status=%d %s" % (s, j.get("applied")))
+    s, st2 = call("GET", "/api/v1/status")
+    mod_print = (st2.get("modified") or {}).get("print", [])
+    check("status shows print dirty BEFORE select", PK in mod_print, repr(mod_print)[:160])
 
-cur_fil = ((st2.get("presets") or {}).get("filaments") or [None])[0]
-check("current filament preset known", bool(cur_fil), repr(cur_fil))
-s, j = call("PUT", "/api/v1/preset", {"type": "filament", "name": cur_fil})
-check("select_preset succeeded", s == 200, "status=%d" % s)
-dc = j.get("discarded_changes")
-check("response carries discarded_changes", dc is not None, repr(dc))
-check("discarded_changes names the print group", bool(dc) and "print" in dc, repr(dc))
+    cur_fil = ((st2.get("presets") or {}).get("filaments") or [None])[0]
+    check("current filament preset known", bool(cur_fil), repr(cur_fil))
+    s, j = call("PUT", "/api/v1/preset", {"type": "filament", "name": cur_fil})
+    check("select_preset succeeded", s == 200, "status=%d" % s)
+    dc = j.get("discarded_changes")
+    check("response carries discarded_changes", dc is not None, repr(dc))
+    check("discarded_changes names the print group", bool(dc) and "print" in dc, repr(dc))
 
-s, st3 = call("GET", "/api/v1/status")
-check("print overrides were in fact discarded",
-      PK not in ((st3.get("modified") or {}).get("print", [])), "")
-now_wl = get_key(PK)
-if now_wl != orig_wl:
-    call("PUT", "/api/v1/config", {PK: orig_wl})
-check("wall_loops restored", get_key(PK) == orig_wl, "orig=%r now=%r" % (orig_wl, get_key(PK)))
+    s, st3 = call("GET", "/api/v1/status")
+    check("print overrides were in fact discarded",
+          PK not in ((st3.get("modified") or {}).get("print", [])), "")
+    now_wl = get_key(PK)
+    if now_wl != orig_wl:
+        call("PUT", "/api/v1/config", {PK: orig_wl})
+    check("wall_loops restored", get_key(PK) == orig_wl, "orig=%r now=%r" % (orig_wl, get_key(PK)))
 
 # ---------------------------------------------------------------- #2669
-print("\n=== #2669 parts refuses a file whose only object has zero volume ===")
 FIXTURES = os.environ.get("ORCA_FIXTURES_DIR",
                           os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote-api-fixtures"))
 FIXTURES_URL = os.environ.get("ORCA_FIXTURES_URL")
@@ -145,8 +147,8 @@ def check_refused_parts_load(case, parts, flat):
           "before=%r after=%r" % (before, after))
     remove_objects_not_in(before)
 
-def run_refused_parts_cases():
-    s, _ = call("POST", "/api/v1/model", {"url": CUBE} if FIXTURES_URL else {"path": CUBE})
+def run_refused_parts_cases(plate_at_start, step, cube, flat):
+    s, _ = call("POST", "/api/v1/model", {"url": cube} if FIXTURES_URL else {"path": cube})
     read_status, plate_with_cube = plate_objects()
     cube_loaded = s == 200 and read_status == 200 and len(plate_with_cube) == len(plate_at_start) + 1
     check("a cube is loaded first so the plate is not empty", cube_loaded,
@@ -154,15 +156,19 @@ def run_refused_parts_cases():
     if not cube_loaded:
         check("parts cases skipped: they need the cube on the plate", False, "")
         return
-    check_refused_parts_load("STEP of two solids + cube + flat STL", [STEP, CUBE, FLAT], FLAT)
-    check_refused_parts_load("cube + flat STL (lone surviving object)", [CUBE, FLAT], FLAT)
+    check_refused_parts_load("STEP of two solids + cube + flat STL", [step, cube, flat], flat)
+    check_refused_parts_load("cube + flat STL (lone surviving object)", [cube, flat], flat)
 
-STEP, CUBE, FLAT = fixture("two_solids.step"), fixture("cube.stl"), fixture("flat.stl")
-s, plate_at_start = plate_objects()
-check("plate readable at the start", s == 200, "status=%d" % s)
-if s == 200:
+def check_parts_refuse_zero_volume_file():
+    print("\n=== #2669 parts refuses a file whose only object has zero volume ===")
+    step, cube, flat = fixture("two_solids.step"), fixture("cube.stl"), fixture("flat.stl")
+    s, plate_at_start = plate_objects()
+    check("plate readable at the start", s == 200, "status=%d" % s)
+    if s != 200:
+        check("parts cases skipped: the plate cannot be put back without its starting state", False, "")
+        return
     try:
-        run_refused_parts_cases()
+        run_refused_parts_cases(plate_at_start, step, cube, flat)
     except Exception as e:
         check("parts cases ran to the end", False, "%s: %s" % (type(e).__name__, e))
     finally:
@@ -174,13 +180,24 @@ if s == 200:
         except Exception as e:
             check("plate back as it was at the start", False,
                   "could not restore it, remove what was added by hand: %s: %s" % (type(e).__name__, e))
-else:
-    check("parts cases skipped: the plate cannot be put back without its starting state", False, "")
 
 # ---------------------------------------------------------------- summary
-print("\n=== summary ===")
-bad_n = sum(1 for _, ok, _ in results if not ok)
-for nme, ok, d in results:
-    if not ok: print("  FAILED: " + nme + "  | " + d)
-print("%d checks, %d failed" % (len(results), bad_n))
-sys.exit(1 if bad_n else 0)
+def print_summary():
+    print("\n=== summary ===")
+    bad_n = sum(1 for _, ok, _ in results if not ok)
+    for nme, ok, d in results:
+        if not ok: print("  FAILED: " + nme + "  | " + d)
+    print("%d checks, %d failed" % (len(results), bad_n))
+    return bad_n
+
+def main():
+    if not TOKEN:
+        sys.exit("set ORCA_TOKEN to the Remote API token")
+    check_connectivity()
+    check_per_filament_length_guard()
+    check_select_preset_discards_changes()
+    check_parts_refuse_zero_volume_file()
+    sys.exit(1 if print_summary() else 0)
+
+if __name__ == "__main__":
+    main()
