@@ -32,3 +32,41 @@ in `.github/workflows/` (ours, `fork-tests.yml`, only runs the tests), `packagin
 conflicts or new files; delete them again. `tests/test_fork_not_published.py` fails while any of them exists.
 The test knows these paths by name: when a merge brings a publishing script or manifest under a new name, delete
 it and add its path to the list in that test.
+
+## Checking a new OrcaSlicer release for a setting
+
+Before moving the slicer to a new OrcaSlicer version, check whether the stable tags after the version we last
+checked bring a setting we are waiting for. Today that is `multi_nozzle_diameter_mode`, the layer height per
+nozzle with mixed nozzle diameters (#3205): v2.5.4 (`74449c731f`) does not have it under `src/`.
+
+```bash
+git -C ~/source/OrcaSlicer-mcp fetch --tags upstream
+python scripts/check_orca_release_key.py --repo ~/source/OrcaSlicer-mcp --since v2.5.4 --json
+```
+
+`--key` (default `multi_nozzle_diameter_mode`) looks for another setting, and without `--json` the report is
+text.
+
+The script only reads what the clone already holds: no fetch, no checkout, no download of missing objects, so
+fetch the tags first. It reads every stable tag `vX.Y.Z` newer than `--since`; older versions, release
+candidates are left out, and only the newer `v*` tags that are not stable are listed as ignored; our `erik-*`
+builds are left out without a mention. For each tag it gives
+the commit, a result and the evidence:
+
+- `found`: an exact match of the key under `src/`, with file and line.
+- `absent`: no exact match under `src/` at that commit.
+- `git_error`: git failed, or the tag has no `src/`.
+- `incomplete_clone`: objects of that tag are missing, as in a partial clone.
+
+The overall result is `incomplete_clone` when any tag is, when the clone is shallow or when the reference tag is
+not in it (tags between it and the newer ones may be missing too); then `git_error`; then `ambiguous_tags` when a
+newer stable tag was not read because a branch has the same name or it does not point to a commit; otherwise
+`checked`, or `no_new_tag` when there is no newer stable tag and nothing changes. The exit status is 0 for
+`checked` and `no_new_tag` and 1 for the rest.
+
+When the key is `found`, follow #3205: record the tag, commit and evidence on that same task and open a single
+isolated validation with made-up 0.4 and 0.6 nozzle profiles (look for an existing one first). When the result
+is `checked` and the key is `absent` in every tag, update #3205 with the newest tag as the reference instead of
+opening another task, and pass that tag as `--since` next time. With any other result keep the reference as it
+is, even if some tags say `absent`: moving it past a tag that was not read would leave that tag out of every
+later check. Fix the clone (fetch the tags, the missing objects or the broken ref) and run it again.
