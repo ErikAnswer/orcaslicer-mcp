@@ -1,0 +1,205 @@
+"""scripts/check_orca_release_key.py against throwaway local repositories: no network, no OrcaSlicer build."""
+import importlib.util
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+_spec = importlib.util.spec_from_file_location(
+    "check_orca_release_key", Path(__file__).resolve().parents[1] / "scripts/check_orca_release_key.py")
+crk = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(crk)
+
+KEY = "multi_nozzle_diameter_mode"
+CONFIG = "src/libslic3r/PrintConfig.cpp"
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+
+def commit_files(repo, files, message):
+    for name, text in files.items():
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        git(repo, "add", name)
+    git(repo, "commit", "-q", "-m", message)
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
+def tag(repo, name, annotated=False):
+    if annotated:
+        git(repo, "tag", "-a", name, "-m", name)
+    else:
+        git(repo, "tag", name)
+
+
+@pytest.fixture
+def orca(tmp_path):
+    repo = tmp_path / "orca"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.email", "test@example.invalid")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "uploadpack.allowFilter", "true")
+    git(repo, "config", "commit.gpgsign", "false")
+    commit_files(repo, {CONFIG: "def(\"layer_height\");\n"}, "2.5.3")
+    tag(repo, "v2.5.3")
+    commit_files(repo, {CONFIG: "def(\"layer_height\");\ndef(\"nozzle_diameter\");\n"}, "2.5.4")
+    tag(repo, "v2.5.4", annotated=True)
+    return repo
+
+
+def add_release_with_key(repo, name):
+    commit_files(repo, {CONFIG: f"def(\"layer_height\");\ndef(\"{KEY}\");\n"}, name)
+    tag(repo, name, annotated=True)
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
+def add_release_without_key(repo, name):
+    commit_files(repo, {
+        CONFIG: f"def(\"layer_height\");\ndef(\"{KEY}_extra\");\n",
+        "doc/notes.md": f"{KEY} lands later\n",
+    }, name)
+    tag(repo, name)
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
+def by_tag(report):
+    return {check.tag: check for check in report.tags}
+
+
+def test_no_new_stable_tag_is_no_change(orca):
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "no_new_tag" and report.tags == []
+    assert crk.main(["--repo", str(orca), "--since", "v2.5.4"]) == 0
+
+
+def test_exact_match_in_src_is_found_with_file_and_line(orca):
+    commit = add_release_with_key(orca, "v2.6.0")
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    check = by_tag(report)["v2.6.0"]
+    assert report.result == "checked"
+    assert (check.commit, check.result) == (commit, "found")
+    assert check.evidence == [f"{CONFIG}:2:def(\"{KEY}\");"]
+
+
+def test_key_only_outside_src_or_as_part_of_a_longer_name_is_absent(orca):
+    commit = add_release_without_key(orca, "v2.6.0")
+    check = by_tag(crk.check_release_key(orca, "v2.5.4", KEY))["v2.6.0"]
+    assert (check.commit, check.result) == (commit, "absent")
+    assert commit[:10] in check.evidence[0]
+
+
+def test_old_versions_release_candidates_and_own_builds_are_left_out(orca):
+    add_release_with_key(orca, "v2.6.0-rc")
+    tag(orca, "erik-v2.6.0-mcp.1")
+    tag(orca, "v2.5.4-beta")
+    add_release_without_key(orca, "v2.6.0")
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert [check.tag for check in report.tags] == ["v2.6.0"]
+    assert report.ignored == [{"tag": "v2.6.0-rc", "reason": "not a stable release tag"}]
+    assert by_tag(report)["v2.6.0"].result == "absent"
+
+
+def test_every_newer_stable_tag_is_read_in_version_order(orca):
+    add_release_without_key(orca, "v2.6.0")
+    add_release_with_key(orca, "v2.10.0")
+    report = crk.check_release_key(orca, "2.5.4", KEY)
+    assert [(c.tag, c.result) for c in report.tags] == [("v2.6.0", "absent"), ("v2.10.0", "found")]
+    assert report.reference == "2.5.4" and crk.reference_argument("2.5.4") == "v2.5.4"
+
+
+def test_tag_name_shared_with_a_branch_is_ambiguous_and_skipped(orca):
+    add_release_with_key(orca, "v2.6.0")
+    git(orca, "branch", "v2.6.0")
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "no_new_tag" and report.tags == []
+    assert report.ignored == [{"tag": "v2.6.0", "reason": "ambiguous: a branch has the same name"}]
+
+
+def test_tag_pointing_at_a_tree_is_ambiguous_and_skipped(orca):
+    tree = git(orca, "rev-parse", "HEAD^{tree}").strip()
+    git(orca, "tag", "v2.6.0", tree)
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.tags == []
+    assert report.ignored == [{"tag": "v2.6.0", "reason": "ambiguous: points to a tree, not a commit"}]
+
+
+def test_tag_without_src_is_a_git_error(orca):
+    git(orca, "rm", "-q", "-r", "src")
+    commit_files(orca, {"README.md": "moved\n"}, "no src")
+    tag(orca, "v2.6.0")
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "git_error"
+    assert by_tag(report)["v2.6.0"].result == "git_error"
+    assert crk.main(["--repo", str(orca)]) == 1
+
+
+def test_path_that_is_not_a_repository_is_a_git_error(tmp_path):
+    report = crk.check_release_key(tmp_path, "v2.5.4", KEY)
+    assert report.result == "git_error" and report.evidence
+    missing = crk.check_release_key(tmp_path / "nowhere", "v2.5.4", KEY)
+    assert missing.result == "git_error" and "not a directory" in missing.evidence[0]
+
+
+def test_clone_without_the_reference_tag_is_incomplete(tmp_path, orca):
+    clone = tmp_path / "notags"
+    subprocess.run(["git", "clone", "-q", "--no-tags", f"file://{orca}", str(clone)], check=True)
+    report = crk.check_release_key(clone, "v2.5.4", KEY)
+    assert report.result == "incomplete_clone" and "v2.5.4" in report.evidence[0]
+
+
+def test_shallow_clone_is_incomplete(tmp_path, orca):
+    clone = tmp_path / "shallow"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{orca}", str(clone)], check=True)
+    report = crk.check_release_key(clone, "v2.5.4", KEY)
+    assert report.result == "incomplete_clone" and "shallow" in report.evidence[0]
+
+
+def test_partial_clone_missing_blobs_is_incomplete_and_fetches_nothing(tmp_path, orca):
+    add_release_with_key(orca, "v2.6.0")
+    clone = tmp_path / "partial"
+    subprocess.run(["git", "clone", "-q", "--no-checkout", "--filter=blob:none", f"file://{orca}", str(clone)],
+                   check=True)
+    objects_before = git(clone, "count-objects", "-v")
+    report = crk.check_release_key(clone, "v2.5.4", KEY)
+    assert report.result == "incomplete_clone"
+    assert by_tag(report)["v2.6.0"].result == "incomplete_clone"
+    assert git(clone, "count-objects", "-v") == objects_before
+
+
+def test_checkout_and_working_tree_stay_untouched(orca):
+    add_release_without_key(orca, "v2.6.0")
+    (orca / CONFIG).write_text(f"def(\"{KEY}\");\n")
+    head, status = git(orca, "rev-parse", "HEAD"), git(orca, "status", "--porcelain")
+    check = by_tag(crk.check_release_key(orca, "v2.5.4", KEY))["v2.6.0"]
+    assert check.result == "absent"
+    assert (git(orca, "rev-parse", "HEAD"), git(orca, "status", "--porcelain")) == (head, status)
+
+
+def test_json_report_carries_tag_commit_result_and_evidence(orca, capsys):
+    commit = add_release_with_key(orca, "v2.6.0")
+    assert crk.main(["--repo", str(orca), "--since", "v2.5.4", "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert (doc["result"], doc["reference"], doc["key"]) == ("checked", "v2.5.4", KEY)
+    assert doc["tags"] == [{"tag": "v2.6.0", "commit": commit, "result": "found",
+                            "evidence": [f"{CONFIG}:2:def(\"{KEY}\");"]}]
+
+
+def test_text_report_names_each_tag_and_its_result(orca, capsys):
+    commit = add_release_without_key(orca, "v2.6.0")
+    add_release_with_key(orca, "v2.6.1-rc")
+    crk.main(["--repo", str(orca)])
+    out = capsys.readouterr().out
+    assert f"v2.6.0  {commit[:10]}  absent" in out
+    assert "Ignored v2.6.1-rc: not a stable release tag" in out
+
+
+@pytest.mark.parametrize("args", [["--since", "v2.6"], ["--since", "v2.6.0-rc"], ["--key", "a b"]])
+def test_bad_reference_or_key_is_refused(args):
+    with pytest.raises(SystemExit) as exc:
+        crk.build_parser().parse_args(args)
+    assert exc.value.code == 2
