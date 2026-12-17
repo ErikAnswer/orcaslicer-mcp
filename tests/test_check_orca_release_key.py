@@ -116,15 +116,17 @@ def test_tag_name_shared_with_a_branch_is_ambiguous_and_skipped(orca):
     add_release_with_key(orca, "v2.6.0")
     git(orca, "branch", "v2.6.0")
     report = crk.check_release_key(orca, "v2.5.4", KEY)
-    assert report.result == "no_new_tag" and report.tags == []
+    assert report.result == "ambiguous_tags" and report.tags == []
     assert report.ignored == [{"tag": "v2.6.0", "reason": "ambiguous: a branch has the same name"}]
+    assert "v2.6.0" in report.evidence[0]
+    assert crk.main(["--repo", str(orca)]) == 1
 
 
 def test_tag_pointing_at_a_tree_is_ambiguous_and_skipped(orca):
     tree = git(orca, "rev-parse", "HEAD^{tree}").strip()
     git(orca, "tag", "v2.6.0", tree)
     report = crk.check_release_key(orca, "v2.5.4", KEY)
-    assert report.tags == []
+    assert report.result == "ambiguous_tags" and report.tags == []
     assert report.ignored == [{"tag": "v2.6.0", "reason": "ambiguous: points to a tree, not a commit"}]
 
 
@@ -203,3 +205,66 @@ def test_bad_reference_or_key_is_refused(args):
     with pytest.raises(SystemExit) as exc:
         crk.build_parser().parse_args(args)
     assert exc.value.code == 2
+
+
+def test_missing_reference_tag_is_incomplete_even_with_newer_tags(orca):
+    git(orca, "tag", "-d", "v2.5.4")
+    add_release_with_key(orca, "v2.7.0")
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "incomplete_clone" and "v2.5.4" in report.evidence[0]
+    assert by_tag(report)["v2.7.0"].result == "found"
+    assert crk.main(["--repo", str(orca)]) == 1
+
+
+def test_matching_line_that_is_not_utf8_still_gives_a_report(orca):
+    (orca / CONFIG).write_bytes(f"def(\"{KEY}\"); // tama\xf1o\n".encode("latin-1"))
+    git(orca, "commit", "-q", "-am", "latin-1")
+    tag(orca, "v2.6.0")
+    check = by_tag(crk.check_release_key(orca, "v2.5.4", KEY))["v2.6.0"]
+    assert check.result == "found" and check.evidence[0].startswith(f"{CONFIG}:1:def(")
+
+
+def test_inherited_git_dir_does_not_replace_the_given_clone(tmp_path, orca, monkeypatch):
+    other = tmp_path / "other"
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    add_release_with_key(orca, "v2.6.0")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert [(c.tag, c.result) for c in report.tags] == [("v2.6.0", "found")]
+
+
+def test_match_with_another_blob_missing_is_still_incomplete(tmp_path, orca):
+    commit_files(orca, {"src/a.cpp": f"{KEY}\n", "src/b.cpp": "other\n"}, "split")
+    tag(orca, "v2.6.0")
+    clone = tmp_path / "partial"
+    subprocess.run(["git", "clone", "-q", "--no-checkout", "--filter=blob:none", f"file://{orca}", str(clone)],
+                   check=True)
+    git(clone, "cat-file", "-p", "v2.6.0:src/a.cpp")
+    check = by_tag(crk.check_release_key(clone, "v2.5.4", KEY))["v2.6.0"]
+    assert check.result == "incomplete_clone"
+    assert "src/a.cpp:1:" + KEY in check.evidence
+
+
+def remove_loose_object(repo, name):
+    sha = git(repo, "rev-parse", name).strip()
+    (repo / ".git" / "objects" / sha[:2] / sha[2:]).unlink()
+    return sha
+
+
+def test_broken_release_candidate_does_not_stop_the_stable_tags(orca):
+    add_release_with_key(orca, "v2.6.0-rc")
+    remove_loose_object(orca, "refs/tags/v2.6.0-rc")
+    add_release_without_key(orca, "v2.6.0")
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "checked"
+    assert by_tag(report)["v2.6.0"].result == "absent"
+
+
+def test_stable_tag_whose_object_is_missing_is_incomplete(orca):
+    add_release_with_key(orca, "v2.6.0")
+    sha = remove_loose_object(orca, "refs/tags/v2.6.0")
+    add_release_without_key(orca, "v2.6.1")
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "incomplete_clone"
+    assert by_tag(report)["v2.6.0"].evidence == [f"object {sha[:10]} of v2.6.0 is not in the clone"]
+    assert by_tag(report)["v2.6.1"].result == "absent"

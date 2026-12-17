@@ -41,23 +41,27 @@ nozzle with mixed nozzle diameters (#3205): v2.5.4 (`74449c731f`) does not have 
 
 ```bash
 git -C ~/source/OrcaSlicer-mcp fetch --tags upstream
-python scripts/check_orca_release_key.py --repo ~/source/OrcaSlicer-mcp --since v2.5.4 \
-  [--key multi_nozzle_diameter_mode] [--json]
+python scripts/check_orca_release_key.py --repo ~/source/OrcaSlicer-mcp --since v2.5.4 --json
 ```
+
+`--key` (default `multi_nozzle_diameter_mode`) looks for another setting, and without `--json` the report is
+text.
 
 The script only reads what the clone already holds: no fetch, no checkout, no download of missing objects, so
 fetch the tags first. It reads every stable tag `vX.Y.Z` newer than `--since`; older versions, release
-candidates, our `erik-*` builds and a tag whose name a branch also has are left out (the newer ones are listed
-as ignored). For each tag it gives the commit, a result and the evidence:
+candidates and our `erik-*` builds are left out (the newer ones are listed as ignored). For each tag it gives
+the commit, a result and the evidence:
 
 - `found`: an exact match of the key under `src/`, with file and line.
 - `absent`: no exact match under `src/` at that commit.
 - `git_error`: git failed, or the tag has no `src/`.
-- `incomplete_clone`: objects are missing (a shallow or partial clone), or the reference tag is not in the
-  clone, so newer tags may be missing too.
+- `incomplete_clone`: objects of that tag are missing, as in a partial clone.
 
-With no newer stable tag the result is `no_new_tag` and nothing changes. The exit status is 0 when every tag was
-read and 1 on `git_error` or `incomplete_clone`.
+The overall result is `incomplete_clone` when any tag is, when the clone is shallow or when the reference tag is
+not in it (tags between it and the newer ones may be missing too); then `git_error`; then `ambiguous_tags` when a
+newer stable tag was not read because a branch has the same name or it does not point to a commit; otherwise
+`checked`, or `no_new_tag` when there is no newer stable tag and nothing changes. The exit status is 0 for
+`checked` and `no_new_tag` and 1 for the rest.
 
 When the key is `found`, follow #3205: record the tag, commit and evidence on that same task and open a single
 isolated validation with made-up 0.4 and 0.6 nozzle profiles (look for an existing one first). When it is

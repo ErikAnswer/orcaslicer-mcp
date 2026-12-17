@@ -2,13 +2,13 @@
 
 Run it from the update-the-fork routine (docs/fork.md) against a local clone of the slicer whose tags are
 fetched. It only reads objects that are already in the clone: no fetch, no checkout, no lazy download of a
-partial clone. Release candidates, our own erik-* builds and tag names that a branch also uses are skipped.
+partial clone. Release candidates and our own erik-* builds are skipped; a newer stable tag whose name a
+branch also uses, or that does not point to a commit, is not read and is reported as ambiguous.
 
-    python scripts/check_orca_release_key.py --repo ~/source/OrcaSlicer-mcp --since v2.5.4 \
-        [--key multi_nozzle_diameter_mode] [--json]
+    python scripts/check_orca_release_key.py --repo ~/source/OrcaSlicer-mcp --since v2.5.4 --json
 
-Exit status 0 when every new tag was read (found or absent, or no new tag); 1 on a git error or an
-incomplete clone.
+Exit status 0 when every new tag was read (found or absent, or no new tag); 1 on a git error, an incomplete
+clone or an ambiguous newer tag.
 """
 import argparse
 import json
@@ -25,12 +25,16 @@ DEFAULT_KEY = "multi_nozzle_diameter_mode"
 SEARCHED_DIR = "src"
 MAX_EVIDENCE_LINES = 20
 MAX_LINE_CHARS = 160
+MAX_TAG_CHAIN = 10
 
 STABLE_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 VERSIONED_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)\D")
+REPOSITORY_OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_INDEX_FILE")
 MISSING_OBJECT_SIGNS = (
     "unable to read",
     "could not read",
+    "missing object",
     "missing blob",
     "missing tree",
     "promisor",
@@ -44,8 +48,10 @@ FOUND = "found"
 ABSENT = "absent"
 GIT_ERROR = "git_error"
 INCOMPLETE_CLONE = "incomplete_clone"
+AMBIGUOUS_TAGS = "ambiguous_tags"
 NO_NEW_TAG = "no_new_tag"
 CHECKED = "checked"
+RESULT_PRIORITY = (INCOMPLETE_CLONE, GIT_ERROR, AMBIGUOUS_TAGS)
 
 
 @dataclass
@@ -83,11 +89,19 @@ class GitFailure(Exception):
         return lines[-1] if lines else str(self)
 
 
+class UnreadableTag(Exception):
+    def __init__(self, check: "TagCheck" = None, ignored: dict = None):
+        super().__init__(check.evidence[0] if check else ignored["reason"])
+        self.check = check
+        self.ignored = ignored
+
+
 class ReadOnlyGit:
     def __init__(self, repo: Path):
         self.repo = repo
+        inherited = {name: value for name, value in os.environ.items() if name not in REPOSITORY_OVERRIDES}
         self.env = {
-            **os.environ,
+            **inherited,
             "GIT_NO_LAZY_FETCH": "1",
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_OPTIONAL_LOCKS": "0",
@@ -97,7 +111,8 @@ class ReadOnlyGit:
     def run(self, *args: str, allowed_codes: tuple = (0,)) -> subprocess.CompletedProcess:
         command = ["git", "-c", "protocol.allow=never", "-c", "core.fsmonitor=false", "-C", str(self.repo), *args]
         try:
-            done = subprocess.run(command, capture_output=True, text=True, env=self.env, check=False)
+            done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  env=self.env, check=False)
         except OSError as exc:
             raise GitFailure(list(args), -1, str(exc)) from exc
         if done.returncode not in allowed_codes:
@@ -106,6 +121,9 @@ class ReadOnlyGit:
 
     def output(self, *args: str) -> str:
         return self.run(*args).stdout
+
+    def has_object(self, name: str) -> bool:
+        return self.run("cat-file", "-e", name, allowed_codes=(0, 1, 128)).returncode == 0
 
 
 def parse_version(text: str):
@@ -125,43 +143,28 @@ def key_argument(text: str) -> str:
     return text
 
 
-@dataclass
-class Ref:
-    name: str
-    object_type: str
-    peeled_type: str
-    peeled_commit: str
-
-
 def read_refs(git: ReadOnlyGit) -> list:
-    fmt = "%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)"
-    refs = []
-    for line in git.output("for-each-ref", f"--format={fmt}").splitlines():
-        name, object_type, object_name, peeled_type, peeled_name = line.split("\0")
-        if peeled_type:
-            refs.append(Ref(name, object_type, peeled_type, peeled_name))
-        else:
-            refs.append(Ref(name, object_type, object_type, object_name))
-    return refs
+    lines = git.output("for-each-ref", "--format=%(refname)%00%(objectname)").splitlines()
+    return [tuple(line.split("\0")) for line in lines]
 
 
 def branch_names(refs: list) -> set:
     names = set()
-    for ref in refs:
-        if ref.name.startswith("refs/heads/"):
-            names.add(ref.name[len("refs/heads/"):])
-        elif ref.name.startswith("refs/remotes/"):
-            names.add(ref.name.split("/", 3)[-1])
+    for name, _ in refs:
+        if name.startswith("refs/heads/"):
+            names.add(name[len("refs/heads/"):])
+        elif name.startswith("refs/remotes/"):
+            names.add(name.split("/", 3)[-1])
     return names
 
 
 def classify_tags(refs: list, reference: tuple):
     branches = branch_names(refs)
-    new_tags, ignored, known_stable = [], [], set()
-    for ref in refs:
-        if not ref.name.startswith("refs/tags/"):
+    candidates, ignored, known_stable = [], [], set()
+    for name, target in refs:
+        if not name.startswith("refs/tags/"):
             continue
-        tag = ref.name[len("refs/tags/"):]
+        tag = name[len("refs/tags/"):]
         version = parse_version(tag) if STABLE_TAG.match(tag) else None
         if version is None:
             loose = VERSIONED_TAG.match(tag)
@@ -173,12 +176,25 @@ def classify_tags(refs: list, reference: tuple):
             continue
         if tag in branches:
             ignored.append({"tag": tag, "reason": "ambiguous: a branch has the same name"})
-        elif ref.peeled_type != "commit":
-            ignored.append({"tag": tag, "reason": f"ambiguous: points to a {ref.peeled_type}, not a commit"})
         else:
-            new_tags.append((version, tag, ref.peeled_commit))
-    new_tags.sort()
-    return [(tag, commit) for _, tag, commit in new_tags], ignored, known_stable
+            candidates.append((version, tag, target))
+    candidates.sort()
+    return [(tag, target) for _, tag, target in candidates], ignored, known_stable
+
+
+def resolve_commit(git: ReadOnlyGit, tag: str, target: str) -> str:
+    name = target
+    for _ in range(MAX_TAG_CHAIN):
+        if not git.has_object(name):
+            raise UnreadableTag(check=TagCheck(tag, "", INCOMPLETE_CLONE,
+                                               [f"object {name[:10]} of {tag} is not in the clone"]))
+        kind = git.output("cat-file", "-t", name).strip()
+        if kind == "commit":
+            return name
+        if kind != "tag":
+            raise UnreadableTag(ignored={"tag": tag, "reason": f"ambiguous: points to a {kind}, not a commit"})
+        name = git.output("cat-file", "tag", name).split("\n", 1)[0].removeprefix("object ").strip()
+    raise UnreadableTag(ignored={"tag": tag, "reason": "ambiguous: chain of tags too long"})
 
 
 def grep_evidence(stdout: str, commit: str) -> list:
@@ -190,9 +206,9 @@ def grep_evidence(stdout: str, commit: str) -> list:
     return shown
 
 
-def failure_check(tag: str, commit: str, failure: GitFailure) -> TagCheck:
+def failure_check(tag: str, commit: str, failure: GitFailure, evidence: list = ()) -> TagCheck:
     result = INCOMPLETE_CLONE if failure.missing_objects else GIT_ERROR
-    return TagCheck(tag, commit, result, [failure.summary()])
+    return TagCheck(tag, commit, result, [failure.summary(), *evidence])
 
 
 def check_tag(git: ReadOnlyGit, tag: str, commit: str, key: str) -> TagCheck:
@@ -206,20 +222,48 @@ def check_tag(git: ReadOnlyGit, tag: str, commit: str, key: str) -> TagCheck:
         )
     except GitFailure as failure:
         return failure_check(tag, commit, failure)
+    if found.stderr.strip():
+        unread = GitFailure(["grep"], found.returncode, found.stderr)
+        return failure_check(tag, commit, unread, grep_evidence(found.stdout, commit))
     if found.returncode == 0:
         return TagCheck(tag, commit, FOUND, grep_evidence(found.stdout, commit))
-    if found.stderr.strip():
-        return failure_check(tag, commit, GitFailure(["grep"], found.returncode, found.stderr))
     return TagCheck(tag, commit, ABSENT, [f"no exact match of {key} under {SEARCHED_DIR}/ at {commit[:10]}"])
 
 
-def overall_result(checks: list) -> str:
+def read_tag(git: ReadOnlyGit, tag: str, target: str, key: str) -> TagCheck:
+    try:
+        commit = resolve_commit(git, tag, target)
+    except GitFailure as failure:
+        return failure_check(tag, "", failure)
+    return check_tag(git, tag, commit, key)
+
+
+def ambiguous_newer(ignored: list) -> list:
+    return [skipped["tag"] for skipped in ignored if skipped["reason"].startswith("ambiguous")]
+
+
+def overall_result(checks: list, ambiguous: list, reference_present: bool) -> str:
     results = {check.result for check in checks}
-    if INCOMPLETE_CLONE in results:
-        return INCOMPLETE_CLONE
-    if GIT_ERROR in results:
-        return GIT_ERROR
-    return CHECKED
+    if not reference_present:
+        results.add(INCOMPLETE_CLONE)
+    if ambiguous:
+        results.add(AMBIGUOUS_TAGS)
+    for result in RESULT_PRIORITY:
+        if result in results:
+            return result
+    return CHECKED if checks else NO_NEW_TAG
+
+
+def overall_evidence(report: Report, ambiguous: list, reference_present: bool) -> list:
+    evidence = []
+    if not reference_present:
+        evidence.append(f"tag {report.reference} is not in the clone, so tags between it and the newer ones "
+                        "may be missing too: fetch the tags first")
+    if ambiguous:
+        evidence.append(f"newer stable tags not read because they are ambiguous: {', '.join(ambiguous)}")
+    if not report.tags and not evidence:
+        evidence.append(f"no stable tag newer than {report.reference}")
+    return evidence
 
 
 def check_release_key(repo: Path, reference: str, key: str) -> Report:
@@ -244,19 +288,20 @@ def check_release_key(repo: Path, reference: str, key: str) -> Report:
         return report
 
     reference_version = parse_version(reference)
-    new_tags, report.ignored, known_stable = classify_tags(refs, reference_version)
-    if not new_tags:
-        if reference_version not in known_stable:
-            report.result = INCOMPLETE_CLONE
-            report.evidence = [f"tag {reference} is not in the clone, so newer tags may be missing too: "
-                               "fetch the tags first"]
-        else:
-            report.result = NO_NEW_TAG
-            report.evidence = [f"no stable tag newer than {reference}"]
-        return report
+    candidates, report.ignored, known_stable = classify_tags(refs, reference_version)
+    for tag, target in candidates:
+        try:
+            report.tags.append(read_tag(git, tag, target, key))
+        except UnreadableTag as unreadable:
+            if unreadable.check:
+                report.tags.append(unreadable.check)
+            else:
+                report.ignored.append(unreadable.ignored)
 
-    report.tags = [check_tag(git, tag, commit, key) for tag, commit in new_tags]
-    report.result = overall_result(report.tags)
+    ambiguous = ambiguous_newer(report.ignored)
+    reference_present = reference_version in known_stable
+    report.result = overall_result(report.tags, ambiguous, reference_present)
+    report.evidence = overall_evidence(report, ambiguous, reference_present)
     return report
 
 
@@ -264,7 +309,7 @@ def render_text(report: Report) -> str:
     lines = [f"Clone {report.repo}, reference {report.reference}, key {report.key}", f"Result: {report.result}"]
     lines += [f"  {line}" for line in report.evidence]
     for check in report.tags:
-        lines.append(f"{check.tag}  {check.commit[:10]}  {check.result}")
+        lines.append(f"{check.tag}  {check.commit[:10] or '-'}  {check.result}")
         lines += [f"  {line}" for line in check.evidence]
     for skipped in report.ignored:
         lines.append(f"Ignored {skipped['tag']}: {skipped['reason']}")

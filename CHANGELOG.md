@@ -8,7 +8,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ## [Unreleased]
 
 ### Added
-- `scripts/check_orca_release_key.py` reads the stable OrcaSlicer tags newer than a reference (v2.5.4 by default) in a local clone and says, per tag, whether an exact setting key is under `src/` (`multi_nozzle_diameter_mode` by default): `found` with file and line, `absent`, `git_error` or `incomplete_clone`, as text or `--json`. It only reads what the clone holds (no fetch, no checkout) and skips older versions, release candidates and tag names a branch also uses. `docs/fork.md` says when to run it while updating the fork.
+- `scripts/check_orca_release_key.py` reads the stable OrcaSlicer tags newer than a reference (v2.5.4 by default) in a local clone and says, per tag, whether an exact setting key is under `src/` (`multi_nozzle_diameter_mode` by default): `found` with file and line, `absent`, `git_error` or `incomplete_clone`, as text or `--json`. It only reads what the clone holds (no fetch, no checkout), skips older versions and release candidates, and does not read a newer tag whose name a branch also uses but says so (`ambiguous_tags`). `docs/fork.md` says when to run it while updating the fork.
 - `load_model` and `load_parts` say what OrcaSlicer left out of a load that worked: when a file had objects with zero volume, OrcaSlicer drops them and the reply comes with `warnings`, one message per file naming it, instead of the dialog it used to open on the PC. Needs the OrcaSlicer MCP build erik-v2.5.3-mcp.27; older builds load the same without saying it.
 
 ### Changed
