@@ -245,7 +245,7 @@ def test_match_with_another_blob_missing_is_still_incomplete(tmp_path, orca):
     git(clone, "cat-file", "-p", "v2.6.0:src/a.cpp")
     check = by_tag(crk.check_release_key(clone, "v2.5.4", KEY))["v2.6.0"]
     assert check.result == "incomplete_clone"
-    assert "src/a.cpp:1:" + KEY in check.evidence
+    assert check.evidence[0].startswith(("error:", "fatal:"))
 
 
 def remove_loose_object(repo, name):
