@@ -29,6 +29,9 @@ MAX_TAG_CHAIN = 10
 
 STABLE_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 VERSIONED_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)\D")
+TAG_IN_MESSAGE = re.compile(r"refs/tags/([^\s'\"]+)")
+GREP_MATCH = re.compile(r"^(.*?:\d+:)(.*)$")
+FAILURE_PREFIXES = ("error:", "fatal:")
 REPOSITORY_OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
                         "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_INDEX_FILE")
 MISSING_OBJECT_SIGNS = (
@@ -103,6 +106,8 @@ class ReadOnlyGit:
         self.env = {
             **inherited,
             "GIT_NO_LAZY_FETCH": "1",
+            "GIT_ALLOW_PROTOCOL": "",
+            "GIT_NO_REPLACE_OBJECTS": "1",
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_OPTIONAL_LOCKS": "0",
             "LC_ALL": "C",
@@ -131,10 +136,14 @@ def parse_version(text: str):
     return tuple(int(part) for part in match.groups()) if match else None
 
 
+def tag_name(version_text: str) -> str:
+    return version_text if version_text.startswith("v") else f"v{version_text}"
+
+
 def reference_argument(text: str) -> str:
     if parse_version(text) is None:
         raise argparse.ArgumentTypeError(f"{text!r} is not a stable version like v2.5.4")
-    return text if text.startswith("v") else f"v{text}"
+    return tag_name(text)
 
 
 def key_argument(text: str) -> str:
@@ -143,9 +152,18 @@ def key_argument(text: str) -> str:
     return text
 
 
-def read_refs(git: ReadOnlyGit) -> list:
-    lines = git.output("for-each-ref", "--format=%(refname)%00%(objectname)").splitlines()
-    return [tuple(line.split("\0")) for line in lines]
+def read_refs(git: ReadOnlyGit):
+    listed = git.run("for-each-ref", "--format=%(refname)%00%(objectname)")
+    refs = [tuple(line.split("\0")) for line in listed.stdout.splitlines()]
+    return refs, [line for line in listed.stderr.splitlines() if line.strip()]
+
+
+def hides_a_tag_to_read(message: str, reference: tuple) -> bool:
+    named = TAG_IN_MESSAGE.search(message)
+    if not named:
+        return True
+    version = parse_version(named.group(1)) if STABLE_TAG.match(named.group(1)) else None
+    return version is not None and version >= reference
 
 
 def branch_names(refs: list) -> set:
@@ -160,18 +178,18 @@ def branch_names(refs: list) -> set:
 
 def classify_tags(refs: list, reference: tuple):
     branches = branch_names(refs)
-    candidates, ignored, known_stable = [], [], set()
+    candidates, ignored, tag_names = [], [], set()
     for name, target in refs:
         if not name.startswith("refs/tags/"):
             continue
         tag = name[len("refs/tags/"):]
+        tag_names.add(tag)
         version = parse_version(tag) if STABLE_TAG.match(tag) else None
         if version is None:
             loose = VERSIONED_TAG.match(tag)
             if loose and tuple(int(p) for p in loose.groups()) > reference:
                 ignored.append({"tag": tag, "reason": "not a stable release tag"})
             continue
-        known_stable.add(version)
         if version <= reference:
             continue
         if tag in branches:
@@ -179,7 +197,7 @@ def classify_tags(refs: list, reference: tuple):
         else:
             candidates.append((version, tag, target))
     candidates.sort()
-    return [(tag, target) for _, tag, target in candidates], ignored, known_stable
+    return [(tag, target) for _, tag, target in candidates], ignored, tag_names
 
 
 def resolve_commit(git: ReadOnlyGit, tag: str, target: str) -> str:
@@ -197,10 +215,16 @@ def resolve_commit(git: ReadOnlyGit, tag: str, target: str) -> str:
     raise UnreadableTag(ignored={"tag": tag, "reason": "ambiguous: chain of tags too long"})
 
 
+def shorten_match(line: str) -> str:
+    match = GREP_MATCH.match(line)
+    place, text = (match.group(1), match.group(2)) if match else ("", line)
+    return place + (text if len(text) <= MAX_LINE_CHARS else text[:MAX_LINE_CHARS] + "...")
+
+
 def grep_evidence(stdout: str, commit: str) -> list:
     prefix = f"{commit}:"
     lines = [line[len(prefix):] if line.startswith(prefix) else line for line in stdout.splitlines()]
-    shown = [line if len(line) <= MAX_LINE_CHARS else line[:MAX_LINE_CHARS] + "..." for line in lines]
+    shown = [shorten_match(line) for line in lines]
     if len(shown) > MAX_EVIDENCE_LINES:
         return shown[:MAX_EVIDENCE_LINES] + [f"... and {len(shown) - MAX_EVIDENCE_LINES} more lines"]
     return shown
@@ -209,6 +233,14 @@ def grep_evidence(stdout: str, commit: str) -> list:
 def failure_check(tag: str, commit: str, failure: GitFailure, evidence: list = ()) -> TagCheck:
     result = INCOMPLETE_CLONE if failure.missing_objects else GIT_ERROR
     return TagCheck(tag, commit, result, [failure.summary(), *evidence])
+
+
+def split_diagnostics(stderr: str):
+    problems, warnings = [], []
+    for line in (line for line in stderr.splitlines() if line.strip()):
+        failed = line.startswith(FAILURE_PREFIXES) or any(sign in line.lower() for sign in MISSING_OBJECT_SIGNS)
+        (problems if failed else warnings).append(line)
+    return problems, warnings
 
 
 def check_tag(git: ReadOnlyGit, tag: str, commit: str, key: str) -> TagCheck:
@@ -222,12 +254,14 @@ def check_tag(git: ReadOnlyGit, tag: str, commit: str, key: str) -> TagCheck:
         )
     except GitFailure as failure:
         return failure_check(tag, commit, failure)
-    if found.stderr.strip():
-        unread = GitFailure(["grep"], found.returncode, found.stderr)
+    problems, warnings = split_diagnostics(found.stderr)
+    if problems:
+        unread = GitFailure(["grep"], found.returncode, "\n".join(problems))
         return failure_check(tag, commit, unread, grep_evidence(found.stdout, commit))
     if found.returncode == 0:
-        return TagCheck(tag, commit, FOUND, grep_evidence(found.stdout, commit))
-    return TagCheck(tag, commit, ABSENT, [f"no exact match of {key} under {SEARCHED_DIR}/ at {commit[:10]}"])
+        return TagCheck(tag, commit, FOUND, grep_evidence(found.stdout, commit) + warnings)
+    absent = f"no exact match of {key} under {SEARCHED_DIR}/ at {commit[:10]}"
+    return TagCheck(tag, commit, ABSENT, [absent, *warnings])
 
 
 def read_tag(git: ReadOnlyGit, tag: str, target: str, key: str) -> TagCheck:
@@ -242,10 +276,12 @@ def ambiguous_newer(ignored: list) -> list:
     return [skipped["tag"] for skipped in ignored if skipped["reason"].startswith("ambiguous")]
 
 
-def overall_result(checks: list, ambiguous: list, reference_present: bool) -> str:
+def overall_result(checks: list, ambiguous: list, reference_present: bool, unreadable_refs: list) -> str:
     results = {check.result for check in checks}
     if not reference_present:
         results.add(INCOMPLETE_CLONE)
+    if unreadable_refs:
+        results.add(GIT_ERROR)
     if ambiguous:
         results.add(AMBIGUOUS_TAGS)
     for result in RESULT_PRIORITY:
@@ -254,8 +290,8 @@ def overall_result(checks: list, ambiguous: list, reference_present: bool) -> st
     return CHECKED if checks else NO_NEW_TAG
 
 
-def overall_evidence(report: Report, ambiguous: list, reference_present: bool) -> list:
-    evidence = []
+def overall_evidence(report: Report, ambiguous: list, reference_present: bool, unreadable_refs: list) -> list:
+    evidence = list(unreadable_refs)
     if not reference_present:
         evidence.append(f"tag {report.reference} is not in the clone, so tags between it and the newer ones "
                         "may be missing too: fetch the tags first")
@@ -267,6 +303,7 @@ def overall_evidence(report: Report, ambiguous: list, reference_present: bool) -
 
 
 def check_release_key(repo: Path, reference: str, key: str) -> Report:
+    reference = tag_name(reference)
     report = Report(str(repo), reference, key, GIT_ERROR)
     if not repo.is_dir():
         report.evidence = [f"{repo} is not a directory"]
@@ -281,14 +318,15 @@ def check_release_key(repo: Path, reference: str, key: str) -> Report:
             report.result = INCOMPLETE_CLONE
             report.evidence = ["shallow clone: tags and history may be missing; unshallow it first"]
             return report
-        refs = read_refs(git)
+        refs, ref_warnings = read_refs(git)
     except GitFailure as failure:
         report.result = INCOMPLETE_CLONE if failure.missing_objects else GIT_ERROR
         report.evidence = [failure.summary()]
         return report
 
     reference_version = parse_version(reference)
-    candidates, report.ignored, known_stable = classify_tags(refs, reference_version)
+    candidates, report.ignored, tag_names = classify_tags(refs, reference_version)
+    unreadable_refs = [line for line in ref_warnings if hides_a_tag_to_read(line, reference_version)]
     for tag, target in candidates:
         try:
             report.tags.append(read_tag(git, tag, target, key))
@@ -299,9 +337,9 @@ def check_release_key(repo: Path, reference: str, key: str) -> Report:
                 report.ignored.append(unreadable.ignored)
 
     ambiguous = ambiguous_newer(report.ignored)
-    reference_present = reference_version in known_stable
-    report.result = overall_result(report.tags, ambiguous, reference_present)
-    report.evidence = overall_evidence(report, ambiguous, reference_present)
+    reference_present = reference in tag_names
+    report.result = overall_result(report.tags, ambiguous, reference_present, unreadable_refs)
+    report.evidence = overall_evidence(report, ambiguous, reference_present, unreadable_refs)
     return report
 
 
@@ -329,6 +367,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     report = check_release_key(args.repo.expanduser(), args.since, args.key)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     print(json.dumps(asdict(report), indent=2) if args.json else render_text(report))
     return 0 if report.result in (NO_NEW_TAG, CHECKED) else 1
 

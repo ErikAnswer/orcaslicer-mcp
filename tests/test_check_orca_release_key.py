@@ -1,7 +1,9 @@
 """scripts/check_orca_release_key.py against throwaway local repositories: no network, no OrcaSlicer build."""
 import importlib.util
+import io
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -45,6 +47,7 @@ def orca(tmp_path):
     git(repo, "config", "user.name", "test")
     git(repo, "config", "uploadpack.allowFilter", "true")
     git(repo, "config", "commit.gpgsign", "false")
+    git(repo, "config", "tag.gpgsign", "false")
     commit_files(repo, {CONFIG: "def(\"layer_height\");\n"}, "2.5.3")
     tag(repo, "v2.5.3")
     commit_files(repo, {CONFIG: "def(\"layer_height\");\ndef(\"nozzle_diameter\");\n"}, "2.5.4")
@@ -109,7 +112,7 @@ def test_every_newer_stable_tag_is_read_in_version_order(orca):
     add_release_with_key(orca, "v2.10.0")
     report = crk.check_release_key(orca, "2.5.4", KEY)
     assert [(c.tag, c.result) for c in report.tags] == [("v2.6.0", "absent"), ("v2.10.0", "found")]
-    assert report.reference == "2.5.4" and crk.reference_argument("2.5.4") == "v2.5.4"
+    assert report.reference == "v2.5.4" and crk.reference_argument("2.5.4") == "v2.5.4"
 
 
 def test_tag_name_shared_with_a_branch_is_ambiguous_and_skipped(orca):
@@ -268,3 +271,70 @@ def test_stable_tag_whose_object_is_missing_is_incomplete(orca):
     assert report.result == "incomplete_clone"
     assert by_tag(report)["v2.6.0"].evidence == [f"object {sha[:10]} of v2.6.0 is not in the clone"]
     assert by_tag(report)["v2.6.1"].result == "absent"
+
+
+def test_broken_ref_file_of_a_newer_tag_is_a_git_error(orca):
+    add_release_without_key(orca, "v2.6.0")
+    git(orca, "pack-refs", "--all")
+    (orca / ".git/refs/tags").mkdir(parents=True, exist_ok=True)
+    (orca / ".git/refs/tags/v2.7.0").write_text("not a sha\n")
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "git_error"
+    assert any("refs/tags/v2.7.0" in line for line in report.evidence)
+
+
+def test_broken_ref_file_of_an_old_tag_does_not_matter(orca):
+    (orca / ".git/refs/tags/v2.4.0").write_text("not a sha\n")
+    assert crk.check_release_key(orca, "v2.5.4", KEY).result == "no_new_tag"
+
+
+def test_benign_grep_warnings_keep_the_result():
+    problems, warnings = crk.split_diagnostics(
+        "warning: Negative patterns are ignored in git attributes\nerror: unable to read 1234\n")
+    assert problems == ["error: unable to read 1234"]
+    assert warnings == ["warning: Negative patterns are ignored in git attributes"]
+
+
+def test_text_report_survives_a_console_that_cannot_encode_it(orca, monkeypatch):
+    (orca / CONFIG).write_bytes(f"def(\"{KEY}\"); // \u4e2d\u6587\n".encode("utf-8"))
+    git(orca, "commit", "-q", "-am", "cjk")
+    tag(orca, "v2.6.0")
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+    assert crk.main(["--repo", str(orca)]) == 0
+    sys.stdout.flush()
+    assert b"v2.6.0" in raw.getvalue()
+
+
+def test_no_lazy_download_even_when_the_clone_allows_its_protocol(tmp_path, orca):
+    add_release_with_key(orca, "v2.6.0")
+    clone = tmp_path / "partial"
+    subprocess.run(["git", "clone", "-q", "--no-checkout", "--filter=blob:none", f"file://{orca}", str(clone)],
+                   check=True)
+    git(clone, "config", "protocol.file.allow", "always")
+    objects_before = git(clone, "count-objects", "-v")
+    reader = crk.ReadOnlyGit(clone)
+    del reader.env["GIT_NO_LAZY_FETCH"]
+    commit = git(clone, "rev-parse", "v2.6.0^{commit}").strip()
+    assert crk.check_tag(reader, "v2.6.0", commit, KEY).result == "incomplete_clone"
+    assert git(clone, "count-objects", "-v") == objects_before
+
+
+def test_replace_refs_do_not_change_what_a_tag_holds(orca):
+    tagged = add_release_without_key(orca, "v2.6.0")
+    other = add_release_with_key(orca, "v2.6.1-rc")
+    git(orca, "replace", tagged, other)
+    assert by_tag(crk.check_release_key(orca, "v2.5.4", KEY))["v2.6.0"].result == "absent"
+
+
+def test_reference_is_matched_by_its_exact_tag_name(orca):
+    git(orca, "tag", "-d", "v2.5.4")
+    git(orca, "tag", "v2.05.4")
+    assert crk.check_release_key(orca, "v2.5.4", KEY).result == "incomplete_clone"
+
+
+def test_long_matching_line_keeps_its_file_and_line_number():
+    long_path = "src/" + "d" * 200 + "/PrintConfig.cpp"
+    line = crk.shorten_match(f"{long_path}:7:" + "x" * 300)
+    assert line.startswith(f"{long_path}:7:") and line.endswith("...")
+    assert len(line) == len(f"{long_path}:7:") + crk.MAX_LINE_CHARS + 3

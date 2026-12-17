@@ -49,7 +49,8 @@ text.
 
 The script only reads what the clone already holds: no fetch, no checkout, no download of missing objects, so
 fetch the tags first. It reads every stable tag `vX.Y.Z` newer than `--since`; older versions, release
-candidates and our `erik-*` builds are left out (the newer ones are listed as ignored). For each tag it gives
+candidates are left out, and only the newer `v*` tags that are not stable are listed as ignored; our `erik-*`
+builds are left out without a mention. For each tag it gives
 the commit, a result and the evidence:
 
 - `found`: an exact match of the key under `src/`, with file and line.
@@ -64,6 +65,8 @@ newer stable tag was not read because a branch has the same name or it does not 
 `checked` and `no_new_tag` and 1 for the rest.
 
 When the key is `found`, follow #3205: record the tag, commit and evidence on that same task and open a single
-isolated validation with made-up 0.4 and 0.6 nozzle profiles (look for an existing one first). When it is
-`absent`, update #3205 with the new tag as the reference instead of opening another task, and pass that tag as
-`--since` next time.
+isolated validation with made-up 0.4 and 0.6 nozzle profiles (look for an existing one first). When the result
+is `checked` and the key is `absent` in every tag, update #3205 with the newest tag as the reference instead of
+opening another task, and pass that tag as `--since` next time. With any other result keep the reference as it
+is, even if some tags say `absent`: moving it past a tag that was not read would leave that tag out of every
+later check. Fix the clone (fetch the tags, the missing objects or the broken ref) and run it again.
