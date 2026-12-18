@@ -2,6 +2,7 @@
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -360,17 +361,30 @@ def test_broken_branch_named_like_a_newer_version_does_not_stop_the_check(orca, 
     assert by_tag(report)["v2.6.0"].result == "found"
 
 
-@pytest.mark.parametrize("name", ["v2.6.0\u2028notes", "v2.6.0'notes"])
+@pytest.mark.parametrize("name", ["v2.6.0\u2028notes", "v2.6.0'notes", "v2.6.0'"])
 def test_broken_tag_whose_name_only_starts_with_a_version_does_not_matter(orca, name):
     (orca / ".git/refs/tags" / name).write_text("not a sha\n")
     assert crk.check_release_key(orca, "v2.5.4", KEY).result == "no_new_tag"
 
 
-def test_clone_whose_folder_ends_in_a_space_is_read(tmp_path, orca):
+@pytest.mark.parametrize("folder", [
+    "orca ",
+    pytest.param(os.fsdecode(b"orca\xff"), marks=pytest.mark.skipif(sys.platform != "linux", reason="byte names")),
+])
+def test_clone_whose_folder_name_is_unusual_is_read(tmp_path, orca, folder):
     add_release_with_key(orca, "v2.6.0")
-    clone = tmp_path / "orca "
+    clone = tmp_path / folder
     subprocess.run(["git", "clone", "-q", str(orca), str(clone)], check=True)
     assert crk.check_release_key(clone, "v2.5.4", KEY).result == "checked"
+
+
+def test_reference_tag_that_git_cannot_read_is_a_git_error(orca):
+    sha = git(orca, "rev-parse", "refs/tags/v2.5.4").strip()
+    loose = orca / ".git" / "objects" / sha[:2] / sha[2:]
+    loose.chmod(0o644)
+    loose.write_bytes(b"corrupt")
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "git_error" and "v2.5.4" in report.evidence[0]
 
 
 def test_tag_name_shared_with_a_remote_branch_is_ambiguous_and_skipped(orca):

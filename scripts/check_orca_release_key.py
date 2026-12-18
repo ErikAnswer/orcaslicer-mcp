@@ -29,7 +29,7 @@ MAX_LINE_CHARS = 160
 
 STABLE_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 VERSIONED_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)\D")
-REF_IN_MESSAGE = re.compile(r"(refs/[^ \t\n]+)")
+REF_IN_MESSAGE = re.compile(r"(['\"]?)(refs/[^ \t\n]+)")
 GREP_MATCH = re.compile(r"^(.*?:\d+:)(.*)$")
 FAILURE_PREFIXES = ("error:", "fatal:")
 BRANCH_NAMESPACES = ("refs/heads/", "refs/remotes/")
@@ -118,16 +118,20 @@ class ReadOnlyGit:
             "LC_ALL": "C",
         }
 
-    def run(self, *args: str, allowed_codes: tuple = (0,)) -> subprocess.CompletedProcess:
+    def run(self, *args: str, allowed_codes: tuple = (0,), raw: bool = False) -> subprocess.CompletedProcess:
         command = ["git", "-c", "protocol.allow=never", "-c", "core.fsmonitor=false", "-C", str(self.repo), *args]
+        decoding = {} if raw else {"text": True, "encoding": "utf-8", "errors": "replace"}
         try:
-            done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                  env=self.env, check=False)
+            done = subprocess.run(command, capture_output=True, env=self.env, check=False, **decoding)
         except OSError as exc:
             raise GitFailure(list(args), -1, str(exc)) from exc
         if done.returncode not in allowed_codes:
-            raise GitFailure(list(args), done.returncode, done.stderr)
+            stderr = done.stderr.decode("utf-8", "replace") if raw else done.stderr
+            raise GitFailure(list(args), done.returncode, stderr)
         return done
+
+    def path_output(self, *args: str) -> str:
+        return os.fsdecode(self.run(*args, raw=True).stdout.removesuffix(b"\n"))
 
     def output(self, *args: str) -> str:
         return self.run(*args).stdout
@@ -176,7 +180,8 @@ def hides_a_tag_to_read(message: str, reference: tuple) -> bool:
     named = REF_IN_MESSAGE.search(message)
     if not named:
         return True
-    refname = named.group(1).rstrip(":'\"")
+    quote, refname = named.group(1), named.group(2).rstrip(":")
+    refname = refname.removesuffix(quote) if quote else refname
     if not refname.startswith("refs/tags/"):
         return False
     name = short_ref_name(refname)
@@ -301,12 +306,15 @@ def read_tag(git: ReadOnlyGit, tag: str, target: str, key: str) -> TagCheck:
 def reference_problem(git: ReadOnlyGit, refs: list, reference: str):
     target = dict(refs).get(f"refs/tags/{reference}")
     if target is None:
-        return (f"tag {reference} is not in the clone, so tags between it and the newer ones may be missing too: "
-                "fetch the tags first")
+        return INCOMPLETE_CLONE, (f"tag {reference} is not in the clone, so tags between it and the newer ones "
+                                  "may be missing too: fetch the tags first")
     try:
         resolve_commit(git, reference, target)
-    except (UnreadableTag, GitFailure) as unreadable:
-        return f"tag {reference} does not lead to a commit in the clone ({unreadable}): fetch the tags again"
+    except UnreadableTag as unreadable:
+        return INCOMPLETE_CLONE, f"tag {reference} does not lead to a commit in the clone ({unreadable})"
+    except GitFailure as failure:
+        result = INCOMPLETE_CLONE if failure.missing_objects else GIT_ERROR
+        return result, f"tag {reference} could not be read: {failure.summary()}"
     return None
 
 
@@ -317,7 +325,7 @@ def ambiguous_newer(ignored: list) -> list:
 def overall_result(checks: list, ambiguous: list, unusable_reference, unreadable_refs: list) -> str:
     results = {check.result for check in checks}
     if unusable_reference:
-        results.add(INCOMPLETE_CLONE)
+        results.add(unusable_reference[0])
     if unreadable_refs:
         results.add(GIT_ERROR)
     if ambiguous:
@@ -331,7 +339,7 @@ def overall_result(checks: list, ambiguous: list, unusable_reference, unreadable
 def overall_evidence(report: Report, ambiguous: list, unusable_reference, unreadable_refs: list) -> list:
     evidence = list(unreadable_refs)
     if unusable_reference:
-        evidence.append(unusable_reference)
+        evidence.append(unusable_reference[1])
     if ambiguous:
         evidence.append(f"newer stable tags not read because they are ambiguous: {', '.join(ambiguous)}")
     if not report.tags and not evidence:
@@ -351,8 +359,7 @@ def check_release_key(repo: Path, reference: str, key: str) -> Report:
         if "true" not in inside:
             report.evidence = [f"{repo} is not a git repository"]
             return report
-        root = git.output("rev-parse", "--absolute-git-dir" if inside[-1] == "true" else "--show-toplevel")
-        root = root.removesuffix("\n")
+        root = git.path_output("rev-parse", "--absolute-git-dir" if inside[-1] == "true" else "--show-toplevel")
         if not is_root_of(root, repo):
             report.evidence = [f"{repo} is inside the repository at {root}, not its root: pass the root"]
             return report
