@@ -350,12 +350,26 @@ def test_broken_branch_ref_does_not_stop_the_check(orca, broken):
     assert by_tag(report)["v2.6.0"].result == "found"
 
 
-def test_broken_branch_named_like_a_newer_tag_is_a_git_error(orca):
+@pytest.mark.parametrize("broken", ["refs/heads/v2.6.0", "refs/remotes/origin/v2.7.0"])
+def test_broken_branch_named_like_a_newer_version_does_not_stop_the_check(orca, broken):
     add_release_with_key(orca, "v2.6.0")
-    (orca / ".git/refs/heads/v2.6.0").write_text("not a sha\n")
+    (orca / ".git" / broken).parent.mkdir(parents=True, exist_ok=True)
+    (orca / ".git" / broken).write_text("not a sha\n")
     report = crk.check_release_key(orca, "v2.5.4", KEY)
-    assert report.result == "git_error"
-    assert any("refs/heads/v2.6.0" in line for line in report.evidence)
+    assert report.result == "checked"
+    assert by_tag(report)["v2.6.0"].result == "found"
+
+
+def test_broken_tag_whose_name_only_starts_with_a_version_does_not_matter(orca):
+    (orca / ".git/refs/tags/v2.6.0\u2028notes").write_text("not a sha\n")
+    assert crk.check_release_key(orca, "v2.5.4", KEY).result == "no_new_tag"
+
+
+def test_clone_whose_folder_ends_in_a_space_is_read(tmp_path, orca):
+    add_release_with_key(orca, "v2.6.0")
+    clone = tmp_path / "orca "
+    subprocess.run(["git", "clone", "-q", str(orca), str(clone)], check=True)
+    assert crk.check_release_key(clone, "v2.5.4", KEY).result == "checked"
 
 
 def test_tag_name_shared_with_a_remote_branch_is_ambiguous_and_skipped(orca):
@@ -430,6 +444,9 @@ def test_chain_of_tags_that_loops_is_ambiguous():
 
 
 class GrepWithAMissingBlob:
+    def __init__(self, returncode):
+        self.returncode = returncode
+
     def has_object(self, name):
         return True
 
@@ -437,10 +454,12 @@ class GrepWithAMissingBlob:
         return {"cat-file": "tree 4b825dc642\nauthor test\n", "ls-tree": "src\n"}[args[0]]
 
     def run(self, *args, allowed_codes=(0,)):
-        return subprocess.CompletedProcess(args, 0, f"c0ffee:src/a.cpp:3:{KEY}\n", "error: unable to read 1234abcd\n")
+        return subprocess.CompletedProcess(args, self.returncode, f"c0ffee:src/a.cpp:3:{KEY}\n",
+                                           "error: unable to read 1234abcd\n")
 
 
-def test_match_next_to_a_missing_object_keeps_the_diagnostic_and_the_line():
-    check = crk.check_tag(GrepWithAMissingBlob(), "v2.6.0", "c0ffee", KEY)
+@pytest.mark.parametrize("returncode", [0, 128])
+def test_match_next_to_a_missing_object_keeps_the_diagnostic_and_the_line(returncode):
+    check = crk.check_tag(GrepWithAMissingBlob(returncode), "v2.6.0", "c0ffee", KEY)
     assert check.result == "incomplete_clone"
     assert check.evidence == ["error: unable to read 1234abcd", f"src/a.cpp:3:{KEY}"]

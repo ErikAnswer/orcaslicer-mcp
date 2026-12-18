@@ -29,7 +29,7 @@ MAX_LINE_CHARS = 160
 
 STABLE_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 VERSIONED_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)\D")
-REF_IN_MESSAGE = re.compile(r"(refs/[^\s'\"]+)")
+REF_IN_MESSAGE = re.compile(r"(refs/[^ \t\n'\"]+)")
 GREP_MATCH = re.compile(r"^(.*?:\d+:)(.*)$")
 FAILURE_PREFIXES = ("error:", "fatal:")
 BRANCH_NAMESPACES = ("refs/heads/", "refs/remotes/")
@@ -176,8 +176,11 @@ def hides_a_tag_to_read(message: str, reference: tuple) -> bool:
     named = REF_IN_MESSAGE.search(message)
     if not named:
         return True
-    name = short_ref_name(named.group(1).rstrip(":"))
-    version = parse_version(name) if name and STABLE_TAG.match(name) else None
+    refname = named.group(1).rstrip(":")
+    if not refname.startswith("refs/tags/"):
+        return False
+    name = short_ref_name(refname)
+    version = parse_version(name) if STABLE_TAG.match(name) else None
     return version is not None and version >= reference
 
 
@@ -273,13 +276,13 @@ def check_tag(git: ReadOnlyGit, tag: str, commit: str, key: str) -> TagCheck:
             return TagCheck(tag, commit, GIT_ERROR, [f"{SEARCHED_DIR}/ is not a directory at {tag}"])
         found = git.run(
             "grep", "-n", "-I", "-F", "-w", "--no-color", "-e", key, commit, "--", SEARCHED_DIR,
-            allowed_codes=(0, 1),
+            allowed_codes=(0, 1, 128),
         )
     except GitFailure as failure:
         return failure_check(tag, commit, failure)
     problems, warnings = split_diagnostics(found.stderr)
-    if problems:
-        unread = GitFailure(["grep"], found.returncode, "\n".join(problems))
+    if problems or found.returncode not in (0, 1):
+        unread = GitFailure(["grep"], found.returncode, "\n".join(problems or warnings))
         return failure_check(tag, commit, unread, grep_evidence(found.stdout, commit))
     if found.returncode == 0:
         return TagCheck(tag, commit, FOUND, grep_evidence(found.stdout, commit) + warnings)
@@ -348,7 +351,8 @@ def check_release_key(repo: Path, reference: str, key: str) -> Report:
         if "true" not in inside:
             report.evidence = [f"{repo} is not a git repository"]
             return report
-        root = git.output("rev-parse", "--absolute-git-dir" if inside[-1] == "true" else "--show-toplevel").strip()
+        root = git.output("rev-parse", "--absolute-git-dir" if inside[-1] == "true" else "--show-toplevel")
+        root = root.removesuffix("\n")
         if not is_root_of(root, repo):
             report.evidence = [f"{repo} is inside the repository at {root}, not its root: pass the root"]
             return report

@@ -67,10 +67,10 @@ For each tag it reads it gives the commit, a result and the evidence:
 
 The overall result is `incomplete_clone` when any tag is, when the clone is shallow or when the reference tag is
 not in it or does not lead to a commit in it (tags between it and the newer ones may be missing too); then
-`git_error`, also when a ref that could hide a newer stable tag is broken (a broken branch with another name does
-not count); then `ambiguous_tags` when a newer stable tag was not read because a branch has the same name or it
-does not point to a commit; otherwise `checked`, or `no_new_tag` when there is no newer stable tag and nothing changes. The exit status is 0 for
-`checked` and `no_new_tag` and 1 for the rest.
+`git_error`, also when a broken tag ref could hide a stable tag from `--since` on (a broken branch does not count);
+then `ambiguous_tags` when a newer stable tag was not read because a branch has the same name or it does not point
+to a commit; otherwise `checked`, or `no_new_tag` when there is no newer stable tag and nothing changes. The exit
+status is 0 for `checked` and `no_new_tag` and 1 for the rest.
 
 When the key is `found`, follow #3205: record the tag, commit and evidence on that same task and open a single
 isolated validation with made-up 0.4 and 0.6 nozzle profiles (look for an existing one first). When the result
