@@ -338,3 +338,109 @@ def test_long_matching_line_keeps_its_file_and_line_number():
     line = crk.shorten_match(f"{long_path}:7:" + "x" * 300)
     assert line.startswith(f"{long_path}:7:") and line.endswith("...")
     assert len(line) == len(f"{long_path}:7:") + crk.MAX_LINE_CHARS + 3
+
+
+@pytest.mark.parametrize("broken", ["refs/heads/feature", "refs/remotes/origin/feature"])
+def test_broken_branch_ref_does_not_stop_the_check(orca, broken):
+    add_release_with_key(orca, "v2.6.0")
+    (orca / ".git" / broken).parent.mkdir(parents=True, exist_ok=True)
+    (orca / ".git" / broken).write_text("not a sha\n")
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "checked"
+    assert by_tag(report)["v2.6.0"].result == "found"
+
+
+def test_broken_branch_named_like_a_newer_tag_is_a_git_error(orca):
+    add_release_with_key(orca, "v2.6.0")
+    (orca / ".git/refs/heads/v2.6.0").write_text("not a sha\n")
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "git_error"
+    assert any("refs/heads/v2.6.0" in line for line in report.evidence)
+
+
+def test_tag_name_shared_with_a_remote_branch_is_ambiguous_and_skipped(orca):
+    add_release_with_key(orca, "v2.6.0")
+    git(orca, "update-ref", "refs/remotes/origin/v2.6.0", "HEAD")
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "ambiguous_tags" and report.tags == []
+    assert report.ignored == [{"tag": "v2.6.0", "reason": "ambiguous: a branch has the same name"}]
+
+
+def test_subdirectory_of_a_clone_is_refused_and_a_bare_repository_is_read(tmp_path, orca):
+    add_release_with_key(orca, "v2.6.0")
+    inside = crk.check_release_key(orca / "src", "v2.5.4", KEY)
+    assert inside.result == "git_error" and "not its root" in inside.evidence[0] and inside.tags == []
+    bare = tmp_path / "bare.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(orca), str(bare)], check=True)
+    assert crk.check_release_key(bare, "v2.5.4", KEY).result == "checked"
+    assert crk.check_release_key(bare / "refs", "v2.5.4", KEY).result == "git_error"
+
+
+def test_tag_whose_root_tree_is_missing_is_incomplete(orca):
+    add_release_with_key(orca, "v2.6.0")
+    tree = remove_loose_object(orca, "v2.6.0^{tree}")
+    check = by_tag(crk.check_release_key(orca, "v2.5.4", KEY))["v2.6.0"]
+    assert check.result == "incomplete_clone"
+    assert check.evidence == [f"tree {tree[:10]} of v2.6.0 is not in the clone"]
+
+
+def test_reference_tag_whose_object_is_missing_is_incomplete(orca):
+    add_release_with_key(orca, "v2.6.0")
+    sha = remove_loose_object(orca, "refs/tags/v2.5.4")
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "incomplete_clone"
+    assert "v2.5.4" in report.evidence[0] and sha[:10] in report.evidence[0]
+    assert by_tag(report)["v2.6.0"].result == "found"
+
+
+def test_branch_name_with_a_line_separator_is_read_as_one_ref(orca):
+    add_release_with_key(orca, "v2.6.0")
+    git(orca, "branch", "v2.6.0\u2028notes")
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "checked"
+    assert by_tag(report)["v2.6.0"].result == "found"
+
+
+def test_chain_of_ten_annotated_tags_is_followed_to_its_commit(orca):
+    commit = commit_files(orca, {CONFIG: f"def(\"{KEY}\");\n"}, "2.6.0")
+    target = "HEAD"
+    for link in range(1, 10):
+        git(orca, "tag", "-a", f"chain-{link}", "-m", f"chain {link}", target)
+        target = f"chain-{link}"
+    git(orca, "tag", "-a", "v2.6.0", "-m", "v2.6.0", target)
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "checked" and report.ignored == []
+    assert (by_tag(report)["v2.6.0"].commit, by_tag(report)["v2.6.0"].result) == (commit, "found")
+
+
+class LoopingTags:
+    def has_object(self, name):
+        return True
+
+    def output(self, *args):
+        if args[:2] == ("cat-file", "-t"):
+            return "tag\n"
+        return f"object {'b' if args[-1] == 'a' else 'a'}\ntype tag\n"
+
+
+def test_chain_of_tags_that_loops_is_ambiguous():
+    with pytest.raises(crk.UnreadableTag) as unreadable:
+        crk.resolve_commit(LoopingTags(), "v2.6.0", "a")
+    assert unreadable.value.ignored == {"tag": "v2.6.0", "reason": "ambiguous: its chain of tags loops"}
+
+
+class GrepWithAMissingBlob:
+    def has_object(self, name):
+        return True
+
+    def output(self, *args):
+        return {"cat-file": "tree 4b825dc642\nauthor test\n", "ls-tree": "src\n"}[args[0]]
+
+    def run(self, *args, allowed_codes=(0,)):
+        return subprocess.CompletedProcess(args, 0, f"c0ffee:src/a.cpp:3:{KEY}\n", "error: unable to read 1234abcd\n")
+
+
+def test_match_next_to_a_missing_object_keeps_the_diagnostic_and_the_line():
+    check = crk.check_tag(GrepWithAMissingBlob(), "v2.6.0", "c0ffee", KEY)
+    assert check.result == "incomplete_clone"
+    assert check.evidence == ["error: unable to read 1234abcd", f"src/a.cpp:3:{KEY}"]

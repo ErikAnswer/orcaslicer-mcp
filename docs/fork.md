@@ -48,10 +48,17 @@ python scripts/check_orca_release_key.py --repo ~/source/OrcaSlicer-mcp --since 
 text.
 
 The script only reads what the clone already holds: no fetch, no checkout, no download of missing objects, so
-fetch the tags first. It reads every stable tag `vX.Y.Z` newer than `--since`; older versions, release
-candidates are left out, and only the newer `v*` tags that are not stable are listed as ignored; our `erik-*`
-builds are left out without a mention. For each tag it gives
-the commit, a result and the evidence:
+fetch the tags first. `--repo` must be the root of the clone (or a bare repository), not a folder inside it. It
+reads every stable tag `vX.Y.Z` newer than `--since`, following annotated tags down to their commit. The other
+tags are skipped in two ways:
+
+- Left out without a mention: tags of versions up to `--since` (stable or not), our `erik-*` builds and any tag
+  that does not start with `v` and a version.
+- Listed under `ignored`, with the reason: newer `v*` tags that are not a stable release (release candidates,
+  betas and the like), and newer stable tags that are not read because they are ambiguous (a local or remote
+  branch has the same name, or the tag does not point to a commit).
+
+For each tag it reads it gives the commit, a result and the evidence:
 
 - `found`: an exact match of the key under `src/`, with file and line.
 - `absent`: no exact match under `src/` at that commit.
@@ -59,9 +66,10 @@ the commit, a result and the evidence:
 - `incomplete_clone`: objects of that tag are missing, as in a partial clone.
 
 The overall result is `incomplete_clone` when any tag is, when the clone is shallow or when the reference tag is
-not in it (tags between it and the newer ones may be missing too); then `git_error`; then `ambiguous_tags` when a
-newer stable tag was not read because a branch has the same name or it does not point to a commit; otherwise
-`checked`, or `no_new_tag` when there is no newer stable tag and nothing changes. The exit status is 0 for
+not in it or does not lead to a commit in it (tags between it and the newer ones may be missing too); then
+`git_error`, also when a ref that could hide a newer stable tag is broken (a broken branch with another name does
+not count); then `ambiguous_tags` when a newer stable tag was not read because a branch has the same name or it
+does not point to a commit; otherwise `checked`, or `no_new_tag` when there is no newer stable tag and nothing changes. The exit status is 0 for
 `checked` and `no_new_tag` and 1 for the rest.
 
 When the key is `found`, follow #3205: record the tag, commit and evidence on that same task and open a single
