@@ -360,8 +360,9 @@ def test_broken_branch_named_like_a_newer_version_does_not_stop_the_check(orca, 
     assert by_tag(report)["v2.6.0"].result == "found"
 
 
-def test_broken_tag_whose_name_only_starts_with_a_version_does_not_matter(orca):
-    (orca / ".git/refs/tags/v2.6.0\u2028notes").write_text("not a sha\n")
+@pytest.mark.parametrize("name", ["v2.6.0\u2028notes", "v2.6.0'notes"])
+def test_broken_tag_whose_name_only_starts_with_a_version_does_not_matter(orca, name):
+    (orca / ".git/refs/tags" / name).write_text("not a sha\n")
     assert crk.check_release_key(orca, "v2.5.4", KEY).result == "no_new_tag"
 
 
@@ -454,6 +455,8 @@ class GrepWithAMissingBlob:
         return {"cat-file": "tree 4b825dc642\nauthor test\n", "ls-tree": "src\n"}[args[0]]
 
     def run(self, *args, allowed_codes=(0,)):
+        if self.returncode not in allowed_codes:
+            raise crk.GitFailure(list(args), self.returncode, "error: unable to read 1234abcd\n")
         return subprocess.CompletedProcess(args, self.returncode, f"c0ffee:src/a.cpp:3:{KEY}\n",
                                            "error: unable to read 1234abcd\n")
 

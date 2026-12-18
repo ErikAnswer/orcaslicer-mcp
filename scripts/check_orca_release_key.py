@@ -29,7 +29,7 @@ MAX_LINE_CHARS = 160
 
 STABLE_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 VERSIONED_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)\D")
-REF_IN_MESSAGE = re.compile(r"(refs/[^ \t\n'\"]+)")
+REF_IN_MESSAGE = re.compile(r"(refs/[^ \t\n]+)")
 GREP_MATCH = re.compile(r"^(.*?:\d+:)(.*)$")
 FAILURE_PREFIXES = ("error:", "fatal:")
 BRANCH_NAMESPACES = ("refs/heads/", "refs/remotes/")
@@ -176,7 +176,7 @@ def hides_a_tag_to_read(message: str, reference: tuple) -> bool:
     named = REF_IN_MESSAGE.search(message)
     if not named:
         return True
-    refname = named.group(1).rstrip(":")
+    refname = named.group(1).rstrip(":'\"")
     if not refname.startswith("refs/tags/"):
         return False
     name = short_ref_name(refname)
