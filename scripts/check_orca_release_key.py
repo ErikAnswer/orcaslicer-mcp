@@ -28,7 +28,7 @@ MAX_EVIDENCE_LINES = 20
 MAX_LINE_CHARS = 160
 
 STABLE_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
-OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+HEX_DIGITS = re.compile(rb"[0-9A-Fa-f]+")
 VERSIONED_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)\D")
 REF_IN_MESSAGE = re.compile(r"(['\"]?)(refs/[^ \t\n]+)")
 GREP_MATCH = re.compile(r"^(.*?:\d+:)(.*)$")
@@ -225,11 +225,11 @@ def classify_tags(refs: list, reference: tuple):
 
 
 def header_object_id(git: ReadOnlyGit, kind: str, name: str, header: str, owner: str) -> str:
-    first_line = git.output("cat-file", kind, name).split("\n", 1)[0]
-    object_id = first_line.removeprefix(f"{header} ")
-    if object_id == first_line or not OBJECT_ID.fullmatch(object_id):
+    first_line = git.run("cat-file", kind, name, raw=True).stdout.split(b"\n", 1)[0]
+    object_id = first_line.removeprefix(f"{header} ".encode())
+    if object_id == first_line or len(object_id) != len(name) or not HEX_DIGITS.fullmatch(object_id):
         raise GitFailure(["cat-file", kind, name], 0, f"{kind} {name[:10]} of {owner} has a malformed {header} header")
-    return object_id
+    return object_id.decode("ascii").lower()
 
 
 def resolve_commit(git: ReadOnlyGit, tag: str, target: str) -> str:
