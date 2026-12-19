@@ -368,7 +368,7 @@ def test_broken_tag_whose_name_only_starts_with_a_version_does_not_matter(orca, 
 
 
 @pytest.mark.parametrize("folder", [
-    "orca ",
+    pytest.param("orca ", marks=pytest.mark.skipif(sys.platform == "win32", reason="trailing spaces are dropped")),
     pytest.param(os.fsdecode(b"orca\xff"), marks=pytest.mark.skipif(sys.platform != "linux", reason="byte names")),
 ])
 def test_clone_whose_folder_name_is_unusual_is_read(tmp_path, orca, folder):
@@ -422,6 +422,51 @@ def test_reference_tag_whose_object_is_missing_is_incomplete(orca):
     assert by_tag(report)["v2.6.0"].result == "found"
 
 
+def write_raw_object(repo, kind, content):
+    written = subprocess.run(["git", "-C", str(repo), "hash-object", "--literally", "-t", kind, "-w", "--stdin"],
+                             input=content, check=True, capture_output=True, text=True)
+    return written.stdout.strip()
+
+
+def point_tag_at(repo, name, sha):
+    (repo / ".git/refs/tags" / name).write_text(f"{sha}\n")
+
+
+def tag_object_pointing_at(repo, name, target):
+    return write_raw_object(repo, "tag", f"object {target}\ntype commit\ntag {name}\n"
+                                         "tagger test <test@example.invalid> 0 +0000\n\nbroken\n")
+
+
+@pytest.mark.parametrize("target", ["HEAD", "main", "c0ffee", "A" * 40])
+def test_tag_whose_object_header_is_not_a_full_id_is_a_git_error(orca, target):
+    add_release_with_key(orca, "v2.6.0")
+    broken = tag_object_pointing_at(orca, "v2.7.0", target)
+    point_tag_at(orca, "v2.7.0", broken)
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "git_error"
+    assert by_tag(report)["v2.7.0"].evidence == [f"tag {broken[:10]} of v2.7.0 has a malformed object header"]
+    assert by_tag(report)["v2.6.0"].result == "found"
+
+
+def test_reference_tag_whose_object_header_is_not_a_full_id_is_a_git_error(orca):
+    add_release_with_key(orca, "v2.6.0")
+    broken = tag_object_pointing_at(orca, "v2.5.4", "HEAD")
+    point_tag_at(orca, "v2.5.4", broken)
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "git_error"
+    assert report.evidence[0] == f"tag v2.5.4 could not be read: tag {broken[:10]} of v2.5.4 has a malformed object header"
+
+
+@pytest.mark.parametrize("header", ["tree nothex", "tree " + "4b825dc642" * 4 + "0", "parent " + "a" * 40])
+def test_commit_whose_tree_header_is_malformed_is_a_git_error_not_an_incomplete_clone(orca, header):
+    broken = write_raw_object(orca, "commit", f"{header}\nauthor test <test@example.invalid> 0 +0000\n"
+                                              "committer test <test@example.invalid> 0 +0000\n\nbroken\n")
+    point_tag_at(orca, "v2.6.0", broken)
+    check = by_tag(crk.check_release_key(orca, "v2.5.4", KEY))["v2.6.0"]
+    assert check.result == "git_error"
+    assert check.evidence == [f"commit {broken[:10]} of v2.6.0 has a malformed tree header"]
+
+
 def test_branch_name_with_a_line_separator_is_read_as_one_ref(orca):
     add_release_with_key(orca, "v2.6.0")
     git(orca, "branch", "v2.6.0\u2028notes")
@@ -442,6 +487,9 @@ def test_chain_of_ten_annotated_tags_is_followed_to_its_commit(orca):
     assert (by_tag(report)["v2.6.0"].commit, by_tag(report)["v2.6.0"].result) == (commit, "found")
 
 
+FIRST_TAG, SECOND_TAG = "a" * 40, "b" * 40
+
+
 class LoopingTags:
     def has_object(self, name):
         return True
@@ -449,12 +497,12 @@ class LoopingTags:
     def output(self, *args):
         if args[:2] == ("cat-file", "-t"):
             return "tag\n"
-        return f"object {'b' if args[-1] == 'a' else 'a'}\ntype tag\n"
+        return f"object {SECOND_TAG if args[-1] == FIRST_TAG else FIRST_TAG}\ntype tag\n"
 
 
 def test_chain_of_tags_that_loops_is_ambiguous():
     with pytest.raises(crk.UnreadableTag) as unreadable:
-        crk.resolve_commit(LoopingTags(), "v2.6.0", "a")
+        crk.resolve_commit(LoopingTags(), "v2.6.0", FIRST_TAG)
     assert unreadable.value.ignored == {"tag": "v2.6.0", "reason": "ambiguous: its chain of tags loops"}
 
 
@@ -466,7 +514,7 @@ class GrepWithAMissingBlob:
         return True
 
     def output(self, *args):
-        return {"cat-file": "tree 4b825dc642\nauthor test\n", "ls-tree": "src\n"}[args[0]]
+        return {"cat-file": "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor test\n", "ls-tree": "src\n"}[args[0]]
 
     def run(self, *args, allowed_codes=(0,)):
         if self.returncode not in allowed_codes:
