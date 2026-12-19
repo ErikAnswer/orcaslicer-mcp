@@ -16,6 +16,7 @@ _spec.loader.exec_module(crk)
 
 KEY = "multi_nozzle_diameter_mode"
 CONFIG = "src/libslic3r/PrintConfig.cpp"
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 def git(repo, *args):
@@ -43,7 +44,7 @@ def tag(repo, name, annotated=False):
 def orca(tmp_path):
     repo = tmp_path / "orca"
     repo.mkdir()
-    git(repo, "init", "-q", "-b", "main")
+    git(repo, "init", "-q", "--object-format=sha1", "-b", "main")
     git(repo, "config", "user.email", "test@example.invalid")
     git(repo, "config", "user.name", "test")
     git(repo, "config", "uploadpack.allowFilter", "true")
@@ -368,12 +369,12 @@ def test_broken_tag_whose_name_only_starts_with_a_version_does_not_matter(orca, 
 
 
 @pytest.mark.parametrize("folder", [
-    "orca ",
-    pytest.param(os.fsdecode(b"orca\xff"), marks=pytest.mark.skipif(sys.platform != "linux", reason="byte names")),
+    pytest.param("orca ", marks=pytest.mark.skipif(sys.platform == "win32", reason="trailing spaces are dropped")),
+    pytest.param(b"orca\xff", marks=pytest.mark.skipif(sys.platform != "linux", reason="byte names")),
 ])
 def test_clone_whose_folder_name_is_unusual_is_read(tmp_path, orca, folder):
     add_release_with_key(orca, "v2.6.0")
-    clone = tmp_path / folder
+    clone = tmp_path / os.fsdecode(folder)
     subprocess.run(["git", "clone", "-q", str(orca), str(clone)], check=True)
     assert crk.check_release_key(clone, "v2.5.4", KEY).result == "checked"
 
@@ -422,6 +423,96 @@ def test_reference_tag_whose_object_is_missing_is_incomplete(orca):
     assert by_tag(report)["v2.6.0"].result == "found"
 
 
+def write_raw_object(repo, kind, content):
+    written = subprocess.run(["git", "-C", str(repo), "hash-object", "--literally", "-t", kind, "-w", "--stdin"],
+                             input=content.encode(), check=True, capture_output=True)
+    return written.stdout.decode().strip()
+
+
+def point_tag_at(repo, name, sha):
+    (repo / ".git/refs/tags" / name).write_text(f"{sha}\n")
+
+
+def tag_object_pointing_at(repo, name, target):
+    return write_raw_object(repo, "tag", f"object {target}\ntype commit\ntag {name}\n"
+                                         "tagger test <test@example.invalid> 0 +0000\n\nbroken\n")
+
+
+@pytest.mark.parametrize("target", ["HEAD", "main", "c0ffee", "g" * 40, "a" * 64, "a" * 39])
+def test_tag_whose_object_header_is_not_a_full_id_is_a_git_error(orca, target):
+    add_release_with_key(orca, "v2.6.0")
+    broken = tag_object_pointing_at(orca, "v2.7.0", target)
+    point_tag_at(orca, "v2.7.0", broken)
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "git_error"
+    assert by_tag(report)["v2.7.0"].evidence == [f"tag {broken[:10]} of v2.7.0 has a malformed object header"]
+    assert by_tag(report)["v2.6.0"].result == "found"
+
+
+def test_reference_tag_whose_object_header_is_not_a_full_id_is_a_git_error(orca):
+    add_release_with_key(orca, "v2.6.0")
+    broken = tag_object_pointing_at(orca, "v2.5.4", "HEAD")
+    point_tag_at(orca, "v2.5.4", broken)
+    report = crk.check_release_key(orca, "v2.5.4", KEY)
+    assert report.result == "git_error"
+    assert report.evidence[0] == f"tag v2.5.4 could not be read: tag {broken[:10]} of v2.5.4 has a malformed object header"
+
+
+@pytest.mark.parametrize("header", [
+    "tree nothex", f"tree {EMPTY_TREE}0", f"tree {EMPTY_TREE}" + "0" * 24, f"tree {EMPTY_TREE}\rjunk", "parent " + "a" * 40,
+])
+def test_commit_whose_tree_header_is_malformed_is_a_git_error_not_an_incomplete_clone(orca, header):
+    broken = write_raw_object(orca, "commit", f"{header}\nauthor test <test@example.invalid> 0 +0000\n"
+                                              "committer test <test@example.invalid> 0 +0000\n\nbroken\n")
+    point_tag_at(orca, "v2.6.0", broken)
+    check = by_tag(crk.check_release_key(orca, "v2.5.4", KEY))["v2.6.0"]
+    assert check.result == "git_error"
+    assert check.evidence == [f"commit {broken[:10]} of v2.6.0 has a malformed tree header"]
+
+
+def test_tag_whose_object_header_hides_a_carriage_return_is_a_git_error(orca):
+    commit = add_release_with_key(orca, "v2.6.0")
+    broken = tag_object_pointing_at(orca, "v2.7.0", f"{commit}\rjunk")
+    point_tag_at(orca, "v2.7.0", broken)
+    assert by_tag(crk.check_release_key(orca, "v2.5.4", KEY))["v2.7.0"].result == "git_error"
+
+
+@pytest.mark.parametrize("kind, header", [("tag", "object"), ("commit", "tree")])
+def test_object_that_ends_right_after_its_first_header_is_a_git_error(orca, kind, header):
+    commit = add_release_with_key(orca, "v2.6.0")
+    tree = git(orca, "rev-parse", "HEAD^{tree}").strip()
+    broken = write_raw_object(orca, kind, f"{header} {commit if kind == 'tag' else tree}")
+    point_tag_at(orca, "v2.7.0", broken)
+    check = by_tag(crk.check_release_key(orca, "v2.5.4", KEY))["v2.7.0"]
+    assert check.result == "git_error"
+    assert check.evidence == [f"{kind} {broken[:10]} of v2.7.0 has a malformed {header} header"]
+
+
+def test_tag_whose_object_header_is_in_upper_case_hex_is_followed(orca):
+    commit = add_release_with_key(orca, "v2.6.0")
+    point_tag_at(orca, "v2.7.0", tag_object_pointing_at(orca, "v2.7.0", commit.upper()))
+    check = by_tag(crk.check_release_key(orca, "v2.5.4", KEY))["v2.7.0"]
+    assert (check.commit, check.result) == (commit, "found")
+
+
+def test_sha256_tag_whose_object_header_is_a_sha1_length_prefix_is_a_git_error(tmp_path):
+    repo = tmp_path / "orca256"
+    repo.mkdir()
+    git(repo, "init", "-q", "--object-format=sha256", "-b", "main")
+    git(repo, "config", "user.email", "test@example.invalid")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "commit.gpgsign", "false")
+    git(repo, "config", "tag.gpgsign", "false")
+    commit_files(repo, {CONFIG: "def(\"layer_height\");\n"}, "2.5.4")
+    tag(repo, "v2.5.4", annotated=True)
+    commit = add_release_with_key(repo, "v2.6.0")
+    broken = tag_object_pointing_at(repo, "v2.7.0", commit[:40])
+    point_tag_at(repo, "v2.7.0", broken)
+    report = crk.check_release_key(repo, "v2.5.4", KEY)
+    assert by_tag(report)["v2.6.0"].result == "found"
+    assert by_tag(report)["v2.7.0"].evidence == [f"tag {broken[:10]} of v2.7.0 has a malformed object header"]
+
+
 def test_branch_name_with_a_line_separator_is_read_as_one_ref(orca):
     add_release_with_key(orca, "v2.6.0")
     git(orca, "branch", "v2.6.0\u2028notes")
@@ -442,20 +533,28 @@ def test_chain_of_ten_annotated_tags_is_followed_to_its_commit(orca):
     assert (by_tag(report)["v2.6.0"].commit, by_tag(report)["v2.6.0"].result) == (commit, "found")
 
 
+FIRST_TAG, SECOND_TAG = "a" * 40, "b" * 40
+
+
 class LoopingTags:
     def has_object(self, name):
         return True
 
     def output(self, *args):
-        if args[:2] == ("cat-file", "-t"):
-            return "tag\n"
-        return f"object {'b' if args[-1] == 'a' else 'a'}\ntype tag\n"
+        return "tag\n"
+
+    def run(self, *args, raw=False):
+        linked = SECOND_TAG if args[-1] == FIRST_TAG else FIRST_TAG
+        return subprocess.CompletedProcess(args, 0, f"object {linked}\ntype tag\n".encode(), b"")
 
 
 def test_chain_of_tags_that_loops_is_ambiguous():
     with pytest.raises(crk.UnreadableTag) as unreadable:
-        crk.resolve_commit(LoopingTags(), "v2.6.0", "a")
+        crk.resolve_commit(LoopingTags(), "v2.6.0", FIRST_TAG)
     assert unreadable.value.ignored == {"tag": "v2.6.0", "reason": "ambiguous: its chain of tags loops"}
+
+
+MATCHED_COMMIT = "c0ffee" * 6 + "c0ff"
 
 
 class GrepWithAMissingBlob:
@@ -466,17 +565,19 @@ class GrepWithAMissingBlob:
         return True
 
     def output(self, *args):
-        return {"cat-file": "tree 4b825dc642\nauthor test\n", "ls-tree": "src\n"}[args[0]]
+        return "src\n"
 
-    def run(self, *args, allowed_codes=(0,)):
+    def run(self, *args, allowed_codes=(0,), raw=False):
+        if args[0] == "cat-file":
+            return subprocess.CompletedProcess(args, 0, f"tree {EMPTY_TREE}\nauthor test\n".encode(), b"")
         if self.returncode not in allowed_codes:
             raise crk.GitFailure(list(args), self.returncode, "error: unable to read 1234abcd\n")
-        return subprocess.CompletedProcess(args, self.returncode, f"c0ffee:src/a.cpp:3:{KEY}\n",
+        return subprocess.CompletedProcess(args, self.returncode, f"{MATCHED_COMMIT}:src/a.cpp:3:{KEY}\n",
                                            "error: unable to read 1234abcd\n")
 
 
 @pytest.mark.parametrize("returncode", [0, 128])
 def test_match_next_to_a_missing_object_keeps_the_diagnostic_and_the_line(returncode):
-    check = crk.check_tag(GrepWithAMissingBlob(returncode), "v2.6.0", "c0ffee", KEY)
+    check = crk.check_tag(GrepWithAMissingBlob(returncode), "v2.6.0", MATCHED_COMMIT, KEY)
     assert check.result == "incomplete_clone"
     assert check.evidence == ["error: unable to read 1234abcd", f"src/a.cpp:3:{KEY}"]

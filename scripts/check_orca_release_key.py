@@ -28,6 +28,7 @@ MAX_EVIDENCE_LINES = 20
 MAX_LINE_CHARS = 160
 
 STABLE_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+HEX_DIGITS = re.compile(rb"[0-9A-Fa-f]+")
 VERSIONED_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)\D")
 REF_IN_MESSAGE = re.compile(r"(['\"]?)(refs/[^ \t\n]+)")
 GREP_MATCH = re.compile(r"^(.*?:\d+:)(.*)$")
@@ -223,6 +224,15 @@ def classify_tags(refs: list, reference: tuple):
     return [(tag, target) for _, tag, target in candidates], ignored
 
 
+def header_object_id(git: ReadOnlyGit, kind: str, name: str, header: str, owner: str) -> str:
+    first_line, line_end, _ = git.run("cat-file", kind, name, raw=True).stdout.partition(b"\n")
+    object_id = first_line.removeprefix(f"{header} ".encode())
+    well_formed = line_end and object_id != first_line and len(object_id) == len(name)
+    if not well_formed or not HEX_DIGITS.fullmatch(object_id):
+        raise GitFailure(["cat-file", kind, name], 0, f"{kind} {name[:10]} of {owner} has a malformed {header} header")
+    return object_id.decode("ascii").lower()
+
+
 def resolve_commit(git: ReadOnlyGit, tag: str, target: str) -> str:
     name, seen = target, set()
     while name not in seen:
@@ -235,12 +245,12 @@ def resolve_commit(git: ReadOnlyGit, tag: str, target: str) -> str:
             return name
         if kind != "tag":
             raise UnreadableTag(ignored={"tag": tag, "reason": f"ambiguous: points to a {kind}, not a commit"})
-        name = git.output("cat-file", "tag", name).split("\n", 1)[0].removeprefix("object ").strip()
+        name = header_object_id(git, "tag", name, "object", tag)
     raise UnreadableTag(ignored={"tag": tag, "reason": "ambiguous: its chain of tags loops"})
 
 
-def root_tree(git: ReadOnlyGit, commit: str) -> str:
-    return git.output("cat-file", "commit", commit).split("\n", 1)[0].removeprefix("tree ").strip()
+def root_tree(git: ReadOnlyGit, tag: str, commit: str) -> str:
+    return header_object_id(git, "commit", commit, "tree", tag)
 
 
 def shorten_match(line: str) -> str:
@@ -273,7 +283,7 @@ def split_diagnostics(stderr: str):
 
 def check_tag(git: ReadOnlyGit, tag: str, commit: str, key: str) -> TagCheck:
     try:
-        tree = root_tree(git, commit)
+        tree = root_tree(git, tag, commit)
         if not git.has_object(tree):
             return TagCheck(tag, commit, INCOMPLETE_CLONE, [f"tree {tree[:10]} of {tag} is not in the clone"])
         listed = git.output("ls-tree", "-d", "--name-only", commit, "--", SEARCHED_DIR).split()
