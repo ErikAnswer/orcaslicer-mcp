@@ -44,7 +44,7 @@ def tag(repo, name, annotated=False):
 def orca(tmp_path):
     repo = tmp_path / "orca"
     repo.mkdir()
-    git(repo, "init", "-q", "-b", "main")
+    git(repo, "init", "-q", "--object-format=sha1", "-b", "main")
     git(repo, "config", "user.email", "test@example.invalid")
     git(repo, "config", "user.name", "test")
     git(repo, "config", "uploadpack.allowFilter", "true")
@@ -370,11 +370,11 @@ def test_broken_tag_whose_name_only_starts_with_a_version_does_not_matter(orca, 
 
 @pytest.mark.parametrize("folder", [
     pytest.param("orca ", marks=pytest.mark.skipif(sys.platform == "win32", reason="trailing spaces are dropped")),
-    pytest.param(os.fsdecode(b"orca\xff"), marks=pytest.mark.skipif(sys.platform != "linux", reason="byte names")),
+    pytest.param(b"orca\xff", marks=pytest.mark.skipif(sys.platform != "linux", reason="byte names")),
 ])
 def test_clone_whose_folder_name_is_unusual_is_read(tmp_path, orca, folder):
     add_release_with_key(orca, "v2.6.0")
-    clone = tmp_path / folder
+    clone = tmp_path / os.fsdecode(folder)
     subprocess.run(["git", "clone", "-q", str(orca), str(clone)], check=True)
     assert crk.check_release_key(clone, "v2.5.4", KEY).result == "checked"
 
@@ -477,6 +477,17 @@ def test_tag_whose_object_header_hides_a_carriage_return_is_a_git_error(orca):
     assert by_tag(crk.check_release_key(orca, "v2.5.4", KEY))["v2.7.0"].result == "git_error"
 
 
+@pytest.mark.parametrize("kind, header", [("tag", "object"), ("commit", "tree")])
+def test_object_that_ends_right_after_its_first_header_is_a_git_error(orca, kind, header):
+    commit = add_release_with_key(orca, "v2.6.0")
+    tree = git(orca, "rev-parse", "HEAD^{tree}").strip()
+    broken = write_raw_object(orca, kind, f"{header} {commit if kind == 'tag' else tree}")
+    point_tag_at(orca, "v2.7.0", broken)
+    check = by_tag(crk.check_release_key(orca, "v2.5.4", KEY))["v2.7.0"]
+    assert check.result == "git_error"
+    assert check.evidence == [f"{kind} {broken[:10]} of v2.7.0 has a malformed {header} header"]
+
+
 def test_tag_whose_object_header_is_in_upper_case_hex_is_followed(orca):
     commit = add_release_with_key(orca, "v2.6.0")
     point_tag_at(orca, "v2.7.0", tag_object_pointing_at(orca, "v2.7.0", commit.upper()))
@@ -490,6 +501,8 @@ def test_sha256_tag_whose_object_header_is_a_sha1_length_prefix_is_a_git_error(t
     git(repo, "init", "-q", "--object-format=sha256", "-b", "main")
     git(repo, "config", "user.email", "test@example.invalid")
     git(repo, "config", "user.name", "test")
+    git(repo, "config", "commit.gpgsign", "false")
+    git(repo, "config", "tag.gpgsign", "false")
     commit_files(repo, {CONFIG: "def(\"layer_height\");\n"}, "2.5.4")
     tag(repo, "v2.5.4", annotated=True)
     commit = add_release_with_key(repo, "v2.6.0")

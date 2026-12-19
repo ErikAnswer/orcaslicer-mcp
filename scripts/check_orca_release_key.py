@@ -225,9 +225,10 @@ def classify_tags(refs: list, reference: tuple):
 
 
 def header_object_id(git: ReadOnlyGit, kind: str, name: str, header: str, owner: str) -> str:
-    first_line = git.run("cat-file", kind, name, raw=True).stdout.split(b"\n", 1)[0]
+    first_line, line_end, _ = git.run("cat-file", kind, name, raw=True).stdout.partition(b"\n")
     object_id = first_line.removeprefix(f"{header} ".encode())
-    if object_id == first_line or len(object_id) != len(name) or not HEX_DIGITS.fullmatch(object_id):
+    well_formed = line_end and object_id != first_line and len(object_id) == len(name)
+    if not well_formed or not HEX_DIGITS.fullmatch(object_id):
         raise GitFailure(["cat-file", kind, name], 0, f"{kind} {name[:10]} of {owner} has a malformed {header} header")
     return object_id.decode("ascii").lower()
 
